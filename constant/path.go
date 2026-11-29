@@ -100,12 +100,12 @@ func (p *path) Resolve(path string) string {
 // IsSafePath return true if path is a subpath of homedir (or in the SAFE_PATHS environment variable)
 //
 // YueLink: the check is made twice — once on the lexical path and once on
-// the path with every existing symlink resolved. Upstream compared the
+// the components that exist below the safe path. Upstream compared the
 // literal strings only, so `<home>/ruleset -> /etc` passed the check and a
 // provider write to `ruleset/x` landed in /etc. When mihomo runs under a
-// privileged helper that is a local privilege escalation. A path whose
-// existing part cannot be resolved (dangling or looping symlink, EACCES)
-// is not provably inside a safe path and is rejected.
+// privileged helper that is a local privilege escalation. See
+// confinedBelow for what the second check examines and why it stops at the
+// safe path itself.
 func (p *path) IsSafePath(path string) bool {
 	if p.allowUnsafePath || features.CMFA {
 		return true
@@ -120,15 +120,7 @@ func (p *path) IsSafePath(path string) bool {
 			// unit tests); the lexical check is all that can be made.
 			return true
 		}
-		realPath, ok := resolveExistingPrefix(path)
-		if !ok {
-			continue
-		}
-		realSafe, ok := resolveExistingPrefix(safePath)
-		if !ok {
-			continue
-		}
-		if isLocalTo(realSafe, realPath) {
+		if confinedBelow(safePath, path) {
 			return true
 		}
 	}
@@ -148,25 +140,19 @@ func (p *path) SafeRoot(path string) (root string, rel string, ok bool) {
 		if !filepath.IsAbs(safePath) || !isLocalTo(safePath, path) {
 			continue
 		}
-		realPath, ok := resolveExistingPrefix(path)
-		if !ok {
-			continue
-		}
-		realSafe, ok := resolveExistingPrefix(safePath)
-		if !ok {
-			continue
-		}
-		if !isLocalTo(realSafe, realPath) {
+		if !confinedBelow(safePath, path) {
 			continue
 		}
 		// The lexical remainder, not the resolved one: the writer must see
 		// (and refuse) a link in the final component, not silently write
-		// to wherever it points.
+		// to wherever it points. The root is the safe path as configured;
+		// os.OpenRoot follows whatever leads to it (the anchor's own
+		// location) and confines everything below it.
 		r, err := filepath.Rel(safePath, path)
 		if err != nil || !filepath.IsLocal(r) {
 			continue
 		}
-		return realSafe, r, true
+		return filepath.Clean(safePath), r, true
 	}
 	return "", "", false
 }
@@ -181,6 +167,78 @@ func isLocalTo(base, target string) bool {
 	return err == nil && filepath.IsLocal(rel)
 }
 
+// confinedBelow reports whether path, already known to be lexically inside
+// safePath, is also physically inside it: no existing component strictly
+// below safePath is a link (or, on Windows, a junction or other name
+// surrogate) that leads out of it.
+//
+// Only the components below the safe path are examined. Where the safe path
+// itself lives — another drive, a redirected AppData, a junction or a
+// folder-mounted volume above it — is chosen by the app, the user or the OS,
+// not by the config author, and resolving it never added protection: the
+// check compared two paths that both pass through the same ancestors. It did
+// make every path unusable whenever an ancestor could not be resolved: since
+// Go 1.23 filepath.EvalSymlinks fails (ENOTDIR) on Windows for any path that
+// crosses a junction or mount point, so a data directory under a redirected
+// AppData rejected all of its own providers ("path is not subpath of home
+// directory or SAFE_PATHS") and the core could not start.
+//
+// When a link does exist below the safe path, the full resolution is used
+// as before; a link that cannot be resolved is not provably inside and is
+// rejected.
+func confinedBelow(safePath, path string) bool {
+	rel, err := filepath.Rel(safePath, path)
+	if err != nil || !filepath.IsLocal(rel) {
+		return false
+	}
+	if rel == "." {
+		return true
+	}
+	cur := filepath.Clean(safePath)
+	for _, part := range strings.Split(rel, string(filepath.Separator)) {
+		cur = filepath.Join(cur, part)
+		fi, err := os.Lstat(cur)
+		if errors.Is(err, fs.ErrNotExist) {
+			// Nothing from here down exists yet, so nothing can be a link.
+			return true
+		}
+		if err != nil {
+			return false
+		}
+		if mayRedirect(fi.Mode()) {
+			return linkStaysInside(safePath, path)
+		}
+	}
+	return true
+}
+
+// mayRedirect reports whether an entry can send a lookup somewhere else: a
+// symlink, or on Windows a reparse point Go does not report as a directory
+// (junctions and mount points are name surrogates and lose ModeDir; other
+// reparse directories, such as cloud-file placeholders, keep it and do not
+// redirect names).
+func mayRedirect(m fs.FileMode) bool {
+	return m&fs.ModeSymlink != 0 || (m&fs.ModeIrregular != 0 && !m.IsDir())
+}
+
+// linkStaysInside is the full check for a path that crosses a link below
+// the safe path: both sides resolved, the result still inside.
+func linkStaysInside(safePath, path string) bool {
+	realPath, ok := resolveExistingPrefix(path)
+	if !ok {
+		return false
+	}
+	realSafe, ok := resolveExistingPrefix(safePath)
+	if !ok {
+		return false
+	}
+	return isLocalTo(realSafe, realPath)
+}
+
+// evalSymlinks is filepath.EvalSymlinks; tests replace it to reproduce a
+// platform where an ancestor of the home dir cannot be resolved.
+var evalSymlinks = filepath.EvalSymlinks
+
 // resolveExistingPrefix resolves every symlink in the longest existing
 // prefix of path and re-appends the components that do not exist yet (they
 // cannot be links). It fails when a component exists but cannot be resolved.
@@ -188,7 +246,7 @@ func resolveExistingPrefix(path string) (string, bool) {
 	path = filepath.Clean(path)
 	var missing []string
 	for range 4096 {
-		if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		if resolved, err := evalSymlinks(path); err == nil {
 			for i := len(missing) - 1; i >= 0; i-- {
 				resolved = filepath.Join(resolved, missing[i])
 			}
