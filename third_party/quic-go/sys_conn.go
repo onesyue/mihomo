@@ -48,9 +48,20 @@ type OOBCapablePacketConn interface {
 
 var _ OOBCapablePacketConn = &net.UDPConn{}
 
-func wrapConn(pc net.PacketConn) (rawConn, error) {
+// ConfigurePacketConnBuffers attempts to raise the kernel UDP receive and send
+// buffers on pc to DesiredReceiveBufferSize / DesiredSendBufferSize. Callers
+// that later wrap pc in an obfuscation layer without SetReadBuffer/SetWriteBuffer
+// can invoke this on the raw UDP socket before wrapping.
+func ConfigurePacketConnBuffers(pc net.PacketConn) {
+	if pc == nil {
+		return
+	}
 	_ = setReceiveBuffer(pc)
 	_ = setSendBuffer(pc)
+}
+
+func wrapConn(pc net.PacketConn) (rawConn, error) {
+	ConfigurePacketConnBuffers(pc)
 
 	conn, ok := pc.(interface {
 		SyscallConn() (syscall.RawConn, error)

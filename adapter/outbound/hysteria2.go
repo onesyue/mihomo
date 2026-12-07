@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/netip"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	N "github.com/metacubex/mihomo/common/net"
@@ -32,8 +33,35 @@ const defaultHopInterval = 30
 type Hysteria2 struct {
 	*Base
 
-	option *Hysteria2Option
-	client *hysteria2.Client
+	option         *Hysteria2Option
+	client         *hysteria2.Client
+	activeQuicConn atomic.Pointer[quic.Conn]
+}
+
+func (h *Hysteria2) evictQUICConn(qc *quic.Conn) {
+	if qc == nil {
+		return
+	}
+	h.activeQuicConn.CompareAndSwap(qc, nil)
+	_ = qc.CloseWithError(0, "dead path")
+}
+
+func (h *Hysteria2) evictStaleQUICConn() {
+	threshold := hy2DeadPathTimeout
+	if threshold <= 0 {
+		return
+	}
+	qc := h.activeQuicConn.Load()
+	if qc == nil {
+		return
+	}
+	if qc.Context().Err() != nil {
+		h.activeQuicConn.CompareAndSwap(qc, nil)
+		return
+	}
+	if qc.UnansweredAckElicitingDuration() >= threshold {
+		h.evictQUICConn(qc)
+	}
 }
 
 type Hysteria2Option struct {
@@ -91,19 +119,23 @@ type Hysteria2RealmOption struct {
 }
 
 func (h *Hysteria2) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.Conn, err error) {
+	h.evictStaleQUICConn()
 	c, err := h.client.DialConn(ctx, M.ParseSocksaddrHostPort(metadata.String(), metadata.DstPort))
 	if err != nil {
+		h.evictStaleQUICConn()
 		return nil, err
 	}
-	return NewConn(c, h), nil
+	return NewConn(newHY2HandshakeStreamConn(c, h, h.activeQuicConn.Load(), hy2DeadPathTimeout), h), nil
 }
 
 func (h *Hysteria2) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (_ C.PacketConn, err error) {
 	if err = h.ResolveUDP(ctx, metadata); err != nil {
 		return nil, err
 	}
+	h.evictStaleQUICConn()
 	pc, err := h.client.ListenPacket(ctx)
 	if err != nil {
+		h.evictStaleQUICConn()
 		return nil, err
 	}
 	if pc == nil {
@@ -198,11 +230,7 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
 		return nil, err
 	}
 
-	if option.UdpMTU == 0 {
-		// "1200" from quic-go's MaxDatagramSize
-		// "-3" from quic-go's DatagramFrame.MaxDataLen
-		option.UdpMTU = 1200 - 3
-	}
+	option.UdpMTU = normalizeHY2UDPMTU(option.UdpMTU)
 
 	quicConfig := &quic.Config{
 		// RFC 9000 minimum: allow a 1280-byte path with obfuscation overhead.
@@ -214,18 +242,24 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
 		MaxConnectionReceiveWindow:     option.MaxConnectionReceiveWindow,
 		// Negotiated idle timeout is the minimum of both peers. sing-quic
 		// fills a zero with 30s, which drops the session after a few lost
-		// 10s probes. 120s is Hysteria's ceiling. KeepAlivePeriod matches
-		// the library default so the client still PINGs if that fill changes.
-		MaxIdleTimeout:  120 * time.Second,
-		KeepAlivePeriod: 10 * time.Second,
+		// probes. 120s is Hysteria's ceiling; KeepAlivePeriod + active dead-path
+		// eviction detect silent blackholes quickly without shrinking idle ceiling.
+		MaxIdleTimeout:  hy2MaxIdleTimeout,
+		KeepAlivePeriod: hy2KeepAlivePeriod,
 	}
+
+	var salamanderPSK []byte
+	if salamanderPassword != "" {
+		salamanderPSK = []byte(salamanderPassword)
+	}
+	packetListener := newHY2PacketDialer(outbound.dialer)
 
 	clientOptions := hysteria2.ClientOptions{
 		Context:            context.TODO(),
 		Logger:             log.SingLogger,
 		SendBPS:            utils.StringToBps(option.Up),
 		ReceiveBPS:         utils.StringToBps(option.Down),
-		SalamanderPassword: salamanderPassword,
+		SalamanderPassword: "", // wrapped in QuicDialer via wrapSalamanderPacketConn for SIMD + socket opt passthrough
 		GeckoPassword:      geckoPassword,
 		GeckoMinPacketSize: geckoMinPacketSize,
 		GeckoMaxPacketSize: geckoMaxPacketSize,
@@ -235,13 +269,28 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
 		UDPDisabled:        false,
 		UdpMTU:             option.UdpMTU,
 		ServerAddress:      M.ParseSocksaddr(addr),
-		PacketListener:     outbound.dialer,
+		PacketListener:     packetListener,
 		QuicDialer: qtls.QuicDialerFunc(func(ctx context.Context, addr string, dialer qtls.PacketDialer, tlsCfg *tls.Config, cfg *quic.Config, early bool) (net.PacketConn, *quic.Conn, error) {
 			err := echConfig.ClientHandle(ctx, tlsCfg)
 			if err != nil {
 				return nil, nil, err
 			}
-			return common.DialQuic(ctx, addr, outbound.DialOptions(), dialer, tlsCfg, cfg, common.DialQuicOption{Early: early})
+			wrappedDialer := qtls.PacketDialerFunc(func(ctx context.Context, network, address string, rAddrPort netip.AddrPort) (net.PacketConn, error) {
+				pc, err := dialer.ListenPacket(ctx, network, address, rAddrPort)
+				if err != nil {
+					return nil, err
+				}
+				quic.ConfigurePacketConnBuffers(unwrapHY2RawPacketConn(pc))
+				if len(salamanderPSK) > 0 {
+					pc = wrapSalamanderPacketConn(pc, salamanderPSK)
+				}
+				return pc, nil
+			})
+			pc, qc, err := common.DialQuic(ctx, addr, outbound.DialOptions(), wrappedDialer, tlsCfg, cfg, common.DialQuicOption{Early: early})
+			if err == nil && qc != nil {
+				outbound.activeQuicConn.Store(qc)
+			}
+			return pc, qc, err
 		}),
 		SetBBRCongestion: func(quicConn *quic.Conn) {
 			common.SetCongestionController(quicConn, "bbr", option.CWND, option.BBRProfile)
