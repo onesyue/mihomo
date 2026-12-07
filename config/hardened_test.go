@@ -20,6 +20,11 @@ ntp:
   write-to-system: true
 iptables:
   enable: true
+dns:
+  enable: true
+  listen: 0.0.0.0:1053
+  nameserver:
+    - 1.1.1.1
 listeners:
   - name: extra
     type: mixed
@@ -63,6 +68,9 @@ func TestHardenedParseStripsPrivilegedSurfaces(t *testing.T) {
 	if len(cfg.Listeners) != 0 {
 		t.Errorf("listeners kept: %d", len(cfg.Listeners))
 	}
+	if cfg.DNS.Listen != "127.0.0.1:1053" {
+		t.Errorf("dns.listen = %q, want 127.0.0.1:1053", cfg.DNS.Listen)
+	}
 }
 
 // Control: outside the helper nothing changes (a desktop user running the
@@ -75,8 +83,36 @@ func TestUnhardenedParseKeepsUpstreamSemantics(t *testing.T) {
 	}
 	applyHardenedPolicy(raw)
 	if raw.ExternalControllerUnix == "" || !raw.NTP.WriteToSystem || len(raw.Listeners) != 1 ||
-		raw.ExternalController != "0.0.0.0:9090" {
+		raw.ExternalController != "0.0.0.0:9090" || raw.DNS.Listen != "0.0.0.0:1053" {
 		t.Fatalf("policy applied without the helper: %+v", raw)
+	}
+}
+
+func TestHardenedDNSListenLoopbackClamp(t *testing.T) {
+	withHardened(t, true)
+	for _, tc := range []struct {
+		name   string
+		enable bool
+		listen string
+		want   string
+	}{
+		{name: "wildcard port only", enable: true, listen: ":1053", want: "127.0.0.1:1053"},
+		{name: "ipv4 any", enable: true, listen: "0.0.0.0:53", want: "127.0.0.1:53"},
+		{name: "ipv6 any", enable: true, listen: "[::]:1053", want: "127.0.0.1:1053"},
+		{name: "ipv4 loopback preserved", enable: true, listen: "127.0.0.1:1053", want: "127.0.0.1:1053"},
+		{name: "ipv6 loopback preserved", enable: true, listen: "[::1]:1053", want: "[::1]:1053"},
+		{name: "empty listen preserved", enable: true, listen: "", want: ""},
+		{name: "disabled dns untouched", enable: false, listen: "0.0.0.0:53", want: "0.0.0.0:53"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := DefaultRawConfig()
+			raw.DNS.Enable = tc.enable
+			raw.DNS.Listen = tc.listen
+			applyHardenedPolicy(raw)
+			if raw.DNS.Listen != tc.want {
+				t.Errorf("raw.DNS.Listen = %q, want %q", raw.DNS.Listen, tc.want)
+			}
+		})
 	}
 }
 

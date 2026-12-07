@@ -54,9 +54,20 @@ func (b *packetBuffer) Release() {
 func (b *packetBuffer) Len() protocol.ByteCount { return protocol.ByteCount(len(b.Data)) }
 func (b *packetBuffer) Cap() protocol.ByteCount { return protocol.ByteCount(cap(b.Data)) }
 
+// basicConnReadBufferSize adds headroom above protocol.MaxPacketBufferSize so
+// wrapped PacketConn implementations (e.g. Salamander's 8-byte salt or Gecko
+// headers read in place via ReadFrom) do not truncate a full 1452-byte QUIC
+// datagram before stripping their obfuscation prefix, while keeping
+// getPacketBuffer() at protocol.MaxPacketBufferSize for packet packing.
+const basicConnReadBufferSize = protocol.MaxPacketBufferSize + 64
+
 func (b *packetBuffer) putBack() {
 	if cap(b.Data) == protocol.MaxPacketBufferSize {
 		bufferPool.Put(b)
+		return
+	}
+	if cap(b.Data) == basicConnReadBufferSize {
+		basicBufferPool.Put(b)
 		return
 	}
 	if cap(b.Data) == protocol.MaxLargePacketBufferSize {
@@ -66,10 +77,17 @@ func (b *packetBuffer) putBack() {
 	panic("putPacketBuffer called with packet of wrong size!")
 }
 
-var bufferPool, largeBufferPool sync.Pool
+var bufferPool, basicBufferPool, largeBufferPool sync.Pool
 
 func getPacketBuffer() *packetBuffer {
 	buf := bufferPool.Get().(*packetBuffer)
+	buf.refCount = 1
+	buf.Data = buf.Data[:0]
+	return buf
+}
+
+func getBasicPacketBuffer() *packetBuffer {
+	buf := basicBufferPool.Get().(*packetBuffer)
 	buf.refCount = 1
 	buf.Data = buf.Data[:0]
 	return buf
@@ -85,6 +103,9 @@ func getLargePacketBuffer() *packetBuffer {
 func init() {
 	bufferPool.New = func() any {
 		return &packetBuffer{Data: make([]byte, 0, protocol.MaxPacketBufferSize)}
+	}
+	basicBufferPool.New = func() any {
+		return &packetBuffer{Data: make([]byte, 0, basicConnReadBufferSize)}
 	}
 	largeBufferPool.New = func() any {
 		return &packetBuffer{Data: make([]byte, 0, protocol.MaxLargePacketBufferSize)}
