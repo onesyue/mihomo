@@ -262,6 +262,10 @@ func (gb *GroupBase) URLTest(ctx context.Context, url string, expectedStatus uti
 	}
 }
 
+func (gb *GroupBase) failedWindow() time.Duration {
+	return max(30*time.Second, time.Duration(gb.testTimeout)*6*time.Millisecond)
+}
+
 func (gb *GroupBase) onDialFailed(adapterType C.AdapterType, err error, fn func()) {
 	if adapterType == C.Direct || adapterType == C.Compatible || adapterType == C.Reject || adapterType == C.Pass || adapterType == C.RejectDrop {
 		return
@@ -280,21 +284,23 @@ func (gb *GroupBase) onDialFailed(adapterType C.AdapterType, err error, fn func(
 		gb.failedTestMux.Lock()
 		defer gb.failedTestMux.Unlock()
 
+		now := time.Now()
 		failures := gb.failedTimes.Add(1)
 		if failures == 1 {
 			log.Debugln("ProxyGroup: %s first failed", gb.Name())
-			gb.failedTime = time.Now()
+			gb.failedTime = now
+		} else if time.Since(gb.failedTime) > gb.failedWindow() {
+			log.Debugln("ProxyGroup: %s failure window expired, restarting failed count at 1", gb.Name())
+			gb.failedTimes.Store(1)
+			gb.failedTime = now
+			failures = 1
 		} else {
-			if time.Since(gb.failedTime) > time.Duration(gb.testTimeout)*time.Millisecond {
-				gb.failedTimes.Store(0)
-				return
-			}
-
 			log.Debugln("ProxyGroup: %s failed count: %d", gb.Name(), failures)
-			if failures >= int64(gb.maxFailedTimes) {
-				log.Warnln("because %s failed multiple times, activate health check", gb.Name())
-				fn()
-			}
+		}
+
+		if failures >= int64(gb.maxFailedTimes) {
+			log.Warnln("because %s failed multiple times, activate health check", gb.Name())
+			fn()
 		}
 	}()
 }

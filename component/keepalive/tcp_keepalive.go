@@ -8,6 +8,8 @@ import (
 	"github.com/metacubex/mihomo/common/atomic"
 )
 
+const minAndroidKeepAliveIdle = 60 * time.Second
+
 var (
 	keepAliveIdle     = atomic.NewInt64(0)
 	keepAliveInterval = atomic.NewInt64(0)
@@ -30,12 +32,18 @@ func KeepAliveInterval() time.Duration {
 	return time.Duration(keepAliveInterval.Load())
 }
 
-func SetDisableKeepAlive(disable bool) {
-	if runtime.GOOS == "android" {
-		setDisableKeepAlive(true)
-	} else {
-		setDisableKeepAlive(disable)
+func shouldDisableKeepAlive(goos string, disable bool, idle time.Duration) bool {
+	if disable {
+		return true
 	}
+	if goos == "android" && idle < minAndroidKeepAliveIdle {
+		return true
+	}
+	return false
+}
+
+func SetDisableKeepAlive(disable bool) {
+	setDisableKeepAlive(disable)
 }
 
 func setDisableKeepAlive(disable bool) {
@@ -43,7 +51,7 @@ func setDisableKeepAlive(disable bool) {
 }
 
 func DisableKeepAlive() bool {
-	return disableKeepAlive.Load()
+	return shouldDisableKeepAlive(runtime.GOOS, disableKeepAlive.Load(), KeepAliveIdle())
 }
 
 func SetNetDialer(dialer *net.Dialer) {

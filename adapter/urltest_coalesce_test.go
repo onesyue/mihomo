@@ -489,3 +489,32 @@ func TestSharedProbeRecordsEachWaiterStageAndWritesHistoryOnce(t *testing.T) {
 		t.Fatalf("sequential URLTest should append a new history record, got %d", got)
 	}
 }
+
+func TestWaiterDeadlineExpiryClosesCallerContextBeforeReturn(t *testing.T) {
+	withUnifiedDelayOff(t)
+	fix := newCoalesceFixture(t)
+	defer close(fix.release)
+	proxy := fix.proxy("node", false)
+	exp := expected204(t)
+	url := fix.url()
+
+	for i := range 60 {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Millisecond)
+		_, err := proxy.URLTest(ctx, url, exp)
+		if err == nil {
+			cancel()
+			t.Fatalf("iter %d: expected timeout error while fixture is held", i)
+		}
+		select {
+		case <-ctx.Done():
+		default:
+			cancel()
+			t.Fatalf("iter %d: URLTest returned err=%v before caller ctx.Done() closed", i, err)
+		}
+		if ctxErr := ctx.Err(); ctxErr == nil {
+			cancel()
+			t.Fatalf("iter %d: URLTest returned err=%v while caller ctx.Err() was nil", i, err)
+		}
+		cancel()
+	}
+}
