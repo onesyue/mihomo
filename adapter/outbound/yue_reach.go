@@ -2,10 +2,12 @@ package outbound
 
 import (
 	"errors"
+	"math/rand/v2"
 	"net"
 	"net/netip"
 	"time"
 
+	"github.com/metacubex/mihomo/common/utils"
 	"github.com/metacubex/mihomo/component/reachhook"
 	C "github.com/metacubex/mihomo/constant"
 )
@@ -60,8 +62,20 @@ func CloneForReachProbe(p C.ProxyAdapter, ip netip.Addr) (C.ProxyAdapter, error)
 			opt.SNI = opt.Server
 		}
 		opt.Server = ip.String()
-		// Pin the configured port: a hop range would spread the probe
-		// across ports the target list did not name.
+		// Probe one port the real client would use. With a hop range set,
+		// the Hysteria2 client never dials `port`: it starts on a random port
+		// of `ports` (sing-quic Client.dial) and hops inside that set. Pinning
+		// the probe to `port` measured an address no user connection takes
+		// (2026-12-10: hop entries with `port` outside the redirect window
+		// read 2/312 in-app while real hopping clients passed). Hopping stays
+		// off so one probe is one handshake on one port.
+		if opt.Ports != "" {
+			port, err := reachHopPort(opt.Ports)
+			if err != nil {
+				return nil, err
+			}
+			opt.Port = port
+		}
 		opt.Ports = ""
 		opt.Name = v.option.Name + " [reach]"
 		return NewHysteria2(opt)
@@ -72,4 +86,25 @@ func CloneForReachProbe(p C.ProxyAdapter, ip netip.Addr) (C.ProxyAdapter, error)
 func isIPLiteral(host string) bool {
 	_, err := netip.ParseAddr(host)
 	return err == nil
+}
+
+// reachHopPick chooses an index in [0, n); tests replace it.
+var reachHopPick = func(n int) int { return rand.IntN(n) }
+
+// reachHopPort picks one port of a Hysteria2 `ports` hop set, uniformly, the
+// way the client picks its first port.
+func reachHopPort(ports string) (int, error) {
+	ranges, err := utils.NewUnsignedRanges[uint16](ports)
+	if err != nil {
+		return 0, err
+	}
+	var all []uint16
+	ranges.Range(func(p uint16) bool {
+		all = append(all, p)
+		return true
+	})
+	if len(all) == 0 {
+		return 0, ErrReachProbeUnsupported
+	}
+	return int(all[reachHopPick(len(all))]), nil
 }
