@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -27,16 +28,17 @@ import (
 )
 
 const (
-	ImageShadowsocks     = "mritd/shadowsocks:latest"
-	ImageShadowsocksRust = "ghcr.io/shadowsocks/ssserver-rust:latest"
-	ImageVmess           = "v2fly/v2fly-core:v4.45.2"
-	ImageVmessLatest     = "sagernet/v2fly-core:latest"
-	ImageVless           = "teddysun/xray:latest"
-	ImageTrojan          = "trojangfw/trojan:latest"
-	ImageTrojanGo        = "p4gefau1t/trojan-go:latest"
-	ImageSnell           = "ghcr.io/icpz/snell-server:latest"
-	ImageXray            = "teddysun/xray:latest"
-	ImageHysteria        = "tobyxdd/hysteria:latest"
+	ImageShadowsocks       = "mritd/shadowsocks:latest"
+	ImageShadowsocksUoT    = "ghcr.io/sagernet/sing-box@sha256:7dc4b49550831228d5160ead9acdff7833e5bc3c5ed843723b2adfa6147f765c" // v1.14.8
+	ImageShadowsocksRust   = "ghcr.io/shadowsocks/ssserver-rust:latest"
+	ImageVmess             = "v2fly/v2fly-core:v4.45.2"
+	ImageVmessLatest       = "sagernet/v2fly-core:latest"
+	ImageShadowsocksPlugin = "teddysun/shadowsocks-libev@sha256:d9a991d15b93c9b1fd7a37d222e8e4406b2015bb28819f10a5f1428369da14f6" // v3.3.6
+	ImageTrojan            = "trojangfw/trojan:latest"
+	ImageTrojanGo          = "p4gefau1t/trojan-go:latest"
+	ImageSnell             = "ghcr.io/icpz/snell-server:latest"
+	ImageXray              = "teddysun/xray@sha256:b3e117b834878d1e12f91e7b16270db104c2f0e5f0effbc0ece9088c473b5393"    // v26.11.9
+	ImageHysteria          = "tobyxdd/hysteria@sha256:4c8c92ba4b9b405c9473d8776b613e4d776141a3fa26ae5084a19c44b49f1e35" // v1.3.5, the Hysteria v1 peer
 )
 
 var (
@@ -86,10 +88,8 @@ func init() {
 
 	imageExist := func(image string) bool {
 		for _, item := range list.Items {
-			for _, tag := range item.RepoTags {
-				if image == tag {
-					return true
-				}
+			if slices.Contains(item.RepoTags, image) || slices.Contains(item.RepoDigests, image) {
+				return true
 			}
 		}
 		return false
@@ -100,7 +100,8 @@ func init() {
 		ImageShadowsocksRust,
 		ImageVmess,
 		ImageVmessLatest,
-		ImageVless,
+		ImageShadowsocksPlugin,
+		ImageShadowsocksUoT,
 		ImageTrojan,
 		ImageTrojanGo,
 		ImageSnell,
@@ -674,7 +675,7 @@ log-level: silent
 	require.NoError(t, err)
 	defer cleanup()
 
-	require.True(t, TCPing(net.JoinHostPort(localIP.String(), "10000")))
+	require.True(t, TCPing("127.0.0.1:10000"))
 	testPingPongWithSocksPort(t, 10000)
 }
 
