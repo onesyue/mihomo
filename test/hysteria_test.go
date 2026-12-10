@@ -37,7 +37,7 @@ func TestMihomo_Hysteria(t *testing.T) {
 
 	proxy, err := outbound.NewHysteria(outbound.HysteriaOption{
 		Name:           "hysteria",
-		Server:         localIP.String(),
+		Server:         "127.0.0.1",
 		Port:           10002,
 		Obfs:           "fuck me till the daylight",
 		Up:             "100",

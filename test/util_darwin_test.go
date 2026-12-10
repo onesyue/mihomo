@@ -23,8 +23,8 @@ func defaultRouteIP() (netip.Addr, error) {
 		return netip.Addr{}, err
 	}
 	for _, addr := range addrs {
-		ip := addr.(*net.IPNet).IP
-		if ip.To4() != nil {
+		ip := addr.(*net.IPNet).IP.To4()
+		if ip != nil {
 			a, _ := netip.AddrFromSlice(ip)
 			return a, nil
 		}

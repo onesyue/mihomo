@@ -1,0 +1,13 @@
+{
+  "inbounds": [
+    {
+      "type": "shadowsocks",
+      "listen": "$TEST_LISTEN_ADDRESS",
+      "listen_port": 10002,
+      "network": "tcp",
+      "method": "aes-128-gcm",
+      "password": "FzcLbKs2dY9mhL"
+    }
+  ],
+  "outbounds": [{"type": "direct"}]
+}

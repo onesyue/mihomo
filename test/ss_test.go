@@ -5,12 +5,13 @@ import (
 	"encoding/base64"
 	"fmt"
 	"net"
+	"net/netip"
 	"testing"
 	"time"
 
 	"github.com/metacubex/mihomo/adapter/outbound"
-	C "github.com/metacubex/mihomo/constant"
 	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/api/types/network"
 	"github.com/stretchr/testify/require"
 )
 
@@ -212,11 +213,10 @@ func TestMihomo_ShadowsocksObfsTLS(t *testing.T) {
 
 func TestMihomo_ShadowsocksV2RayPlugin(t *testing.T) {
 	cfg := &container.Config{
-		Image: ImageShadowsocks,
-		Env: []string{
-			"SS_MODULE=ss-server",
-			"SS_CONFIG=-s 0.0.0.0 -u -p 10002 -m chacha20-ietf-poly1305 -k FzcLbKs2dY9mhL --plugin v2ray-plugin --plugin-opts=server",
-		},
+		Image: ImageShadowsocksPlugin,
+		Cmd: []string{"ss-server", "-s", "0.0.0.0", "-u", "-p", "10002",
+			"-m", "chacha20-ietf-poly1305", "-k", "FzcLbKs2dY9mhL",
+			"--plugin", "v2ray-plugin", "--plugin-opts", "server"},
 		ExposedPorts: defaultExposedPorts,
 	}
 	hostCfg := &container.HostConfig{
@@ -232,7 +232,7 @@ func TestMihomo_ShadowsocksV2RayPlugin(t *testing.T) {
 
 	proxy, err := outbound.NewShadowSocks(outbound.ShadowSocksOption{
 		Name:     "ss",
-		Server:   localIP.String(),
+		Server:   "127.0.0.1",
 		Port:     10002,
 		Password: "FzcLbKs2dY9mhL",
 		Cipher:   "chacha20-ietf-poly1305",
@@ -281,18 +281,20 @@ func Benchmark_Shadowsocks(b *testing.B) {
 }
 
 func TestMihomo_ShadowsocksUoT(t *testing.T) {
-	configPath := C.Path.Resolve("xray-shadowsocks.json")
+	configPath := singBoxUoTConfig(t)
+	peerPort := network.MustParsePort("10002/tcp")
 
 	cfg := &container.Config{
-		Image:        ImageVless,
-		ExposedPorts: defaultExposedPorts,
+		Image:        ImageShadowsocksUoT,
+		Cmd:          []string{"run", "-c", "/fixture.json"},
+		ExposedPorts: network.PortSet{peerPort: {}},
 	}
 	hostCfg := &container.HostConfig{
-		PortBindings: defaultPortBindings,
-		Binds:        []string{fmt.Sprintf("%s:/etc/xray/config.json", configPath)},
+		PortBindings: network.PortMap{peerPort: {{HostIP: netip.MustParseAddr("127.0.0.1"), HostPort: "10002"}}},
+		Binds:        []string{fmt.Sprintf("%s:/fixture.json:ro", configPath)},
 	}
 
-	id, err := startContainer(cfg, hostCfg, "xray-ss")
+	id, err := startContainer(cfg, hostCfg, "sing-box-ss-uot")
 	require.NoError(t, err)
 
 	t.Cleanup(func() {
@@ -301,7 +303,7 @@ func TestMihomo_ShadowsocksUoT(t *testing.T) {
 
 	proxy, err := outbound.NewShadowSocks(outbound.ShadowSocksOption{
 		Name:       "ss",
-		Server:     localIP.String(),
+		Server:     "127.0.0.1",
 		Port:       10002,
 		Password:   "FzcLbKs2dY9mhL",
 		Cipher:     "aes-128-gcm",
