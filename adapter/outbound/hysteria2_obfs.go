@@ -30,11 +30,6 @@ const (
 	// payload budget on 1500B IPv6/PPPoE + Salamander paths (1400 - 3 = 1397).
 	maxHY2UDPMTU = 1400 - 3
 
-	// hy2MaxIdleTimeout must remain at Hysteria2's 120s ceiling so QUIC transport
-	// parameter negotiation does not shrink the server's idle window.
-	hy2MaxIdleTimeout  = 120 * time.Second
-	hy2KeepAlivePeriod = 8 * time.Second
-
 	salamanderSaltLen = 8
 	salamanderBufSize = 2048
 )

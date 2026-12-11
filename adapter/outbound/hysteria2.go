@@ -240,12 +240,6 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
 		MaxStreamReceiveWindow:         option.MaxStreamReceiveWindow,
 		InitialConnectionReceiveWindow: option.InitialConnectionReceiveWindow,
 		MaxConnectionReceiveWindow:     option.MaxConnectionReceiveWindow,
-		// Negotiated idle timeout is the minimum of both peers. sing-quic
-		// fills a zero with 30s, which drops the session after a few lost
-		// probes. 120s is Hysteria's ceiling; KeepAlivePeriod + active dead-path
-		// eviction detect silent blackholes quickly without shrinking idle ceiling.
-		MaxIdleTimeout:  hy2MaxIdleTimeout,
-		KeepAlivePeriod: hy2KeepAlivePeriod,
 	}
 
 	var salamanderPSK []byte
