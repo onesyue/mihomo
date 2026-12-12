@@ -5,6 +5,7 @@
 # 其余保持与上游一致，减少后续 rebase 冲突面。
 name: Test
 on:
+  workflow_dispatch:
   push:
     paths-ignore:
       - "docs/**"
