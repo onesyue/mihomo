@@ -7,6 +7,7 @@ import (
 	"io"
 	stdhttp "net/http"
 	stdtest "net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -18,17 +19,45 @@ import (
 	"github.com/metacubex/mihomo/adapter/outbound"
 	"github.com/metacubex/mihomo/adapter/outboundgroup"
 	"github.com/metacubex/mihomo/adapter/provider"
+	"github.com/metacubex/mihomo/component/profile/cachefile"
 	C "github.com/metacubex/mihomo/constant"
 	P "github.com/metacubex/mihomo/constant/provider"
 	"github.com/metacubex/mihomo/tunnel"
 	"github.com/stretchr/testify/require"
 )
 
+// The cache is a process singleton. Keep its directory alive for the whole
+// suite and close the database before Windows tries to remove the file.
+func TestMain(m *testing.M) {
+	home, err := os.MkdirTemp("", "mihomo-route-*")
+	if err != nil {
+		panic(err)
+	}
+	oldHome := C.Path.HomeDir()
+	C.SetHomeDir(home)
+	defer func() {
+		C.SetHomeDir(oldHome)
+		if err := os.RemoveAll(home); err != nil {
+			panic(err)
+		}
+	}()
+	cache := cachefile.Cache()
+	if cache.DB == nil {
+		panic("failed to open the route test cache")
+	}
+	defer func() {
+		if err := cache.Close(); err != nil {
+			panic(err)
+		}
+	}()
+	m.Run()
+}
+
 func selectorFixture(t *testing.T) (http.Handler, map[string]C.Proxy) {
 	t.Helper()
-	oldHome := C.Path.HomeDir()
-	C.SetHomeDir(t.TempDir())
-	t.Cleanup(func() { C.SetHomeDir(oldHome) })
+	require.NotNil(t, cachefile.Cache().DB)
+	_, statErr := os.Stat(C.Path.Cache())
+	require.NoError(t, statErr, "the selector must use the live package cache")
 	members := []C.Proxy{
 		adapter.NewProxy(outbound.NewDirectWithOption(outbound.DirectOption{Name: "one"})),
 		adapter.NewProxy(outbound.NewBase(outbound.BaseOption{Name: "two", Type: C.Vless})),
