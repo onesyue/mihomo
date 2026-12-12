@@ -15,7 +15,7 @@
   ],
   "export_tar_sha256": "88ceb634f096d76821e0ccab224eccfc81675f1f430e0a8b3e82ab02b20bb5de",
   "file_count": 411,
-  "file_set_sha256": "f6d2e2fddb6c7601291329c07b31a2a47cbd8e81404a6258b0db24a16f778998",
+  "file_set_sha256": "150ddacae0b8b12f2c7c487578a4ca7f791ca86e83b0cf4550e5de5a9365033c",
   "digest_format": "SHA256 of sorted UTF-8 lines: file-sha256 + two spaces + module-relative POSIX path + LF",
-  "reason": "The signed maintenance repository is private. Ship one exact source copy with LICENSE so recursive checkouts and archives build without private dependency credentials. Runtime change is the upstream coalesced-close AEAD overhead fix; 1200-byte and maximum-buffer regression tests are included."
+  "reason": "The signed maintenance repository is private. Ship one exact source copy with LICENSE so recursive checkouts and archives build without private dependency credentials. Runtime changes include the upstream coalesced-close AEAD overhead fix, basicConn obfuscation read headroom and strict DF capability detection, plus socket buffer tuning and unanswered ack-eliciting duration tracking for Hysteria2."
 }

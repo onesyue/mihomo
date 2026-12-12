@@ -48,14 +48,25 @@ type OOBCapablePacketConn interface {
 
 var _ OOBCapablePacketConn = &net.UDPConn{}
 
-func wrapConn(pc net.PacketConn) (rawConn, error) {
+// ConfigurePacketConnBuffers attempts to raise the kernel UDP receive and send
+// buffers on pc to DesiredReceiveBufferSize / DesiredSendBufferSize. Callers
+// that later wrap pc in an obfuscation layer without SetReadBuffer/SetWriteBuffer
+// can invoke this on the raw UDP socket before wrapping.
+func ConfigurePacketConnBuffers(pc net.PacketConn) {
+	if pc == nil {
+		return
+	}
 	_ = setReceiveBuffer(pc)
 	_ = setSendBuffer(pc)
+}
+
+func wrapConn(pc net.PacketConn) (rawConn, error) {
+	ConfigurePacketConnBuffers(pc)
 
 	conn, ok := pc.(interface {
 		SyscallConn() (syscall.RawConn, error)
 	})
-	var supportsDF bool = true
+	var supportsDF bool
 	if ok {
 		rawConn, err := conn.SyscallConn()
 		if err != nil {
@@ -92,10 +103,11 @@ type basicConn struct {
 var _ rawConn = &basicConn{}
 
 func (c *basicConn) ReadPacket() (receivedPacket, error) {
-	buffer := getPacketBuffer()
-	// The packet size should not exceed protocol.MaxPacketBufferSize bytes
-	// If it does, we only read a truncated packet, which will then end up undecryptable
-	buffer.Data = buffer.Data[:protocol.MaxPacketBufferSize]
+	buffer := getBasicPacketBuffer()
+	// Provide headroom above protocol.MaxPacketBufferSize so wrapped PacketConns
+	// (such as Salamander/Gecko) can read their wire prefix in place before
+	// stripping it down to the QUIC payload.
+	buffer.Data = buffer.Data[:basicConnReadBufferSize]
 	n, addr, err := c.ReadFrom(buffer.Data)
 	if err != nil {
 		buffer.Release()

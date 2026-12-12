@@ -190,6 +190,18 @@ func (f *urlTestFlight) wait(ctx context.Context) (uint16, error) {
 	case <-ctx.Done():
 		return 0, ctx.Err()
 	case <-f.done:
+		if f.err != nil {
+			if err := ctx.Err(); err != nil {
+				return 0, err
+			}
+			if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
+				if done := ctx.Done(); done != nil {
+					<-done
+					return 0, ctx.Err()
+				}
+				return 0, context.DeadlineExceeded
+			}
+		}
 		return f.t, f.err
 	}
 }

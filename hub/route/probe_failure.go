@@ -3,8 +3,10 @@ package route
 import (
 	"errors"
 	"net"
+	"strings"
 
 	"github.com/metacubex/mihomo/component/resolver"
+	"github.com/metacubex/mihomo/dns"
 )
 
 // classifyProbeFailure keeps the closed stage from an in-flight URL test and
@@ -33,5 +35,10 @@ func entryDNSFailure(err error) bool {
 	if errors.As(err, &dnsErr) {
 		return true
 	}
-	return errors.Is(err, resolver.ErrIPNotFound)
+	if errors.Is(err, resolver.ErrIPNotFound) || errors.Is(err, dns.ErrAllRequestsFailed) {
+		return true
+	}
+	// Some dial paths flatten the chain with %v; the resolver outage text is
+	// fixed and carries no name, so matching it cannot copy the entry host.
+	return strings.Contains(err.Error(), dns.ErrAllRequestsFailed.Error())
 }

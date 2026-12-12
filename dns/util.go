@@ -19,6 +19,10 @@ import (
 	"golang.org/x/exp/slices"
 )
 
+// ErrAllRequestsFailed is returned when every configured nameserver failed for
+// a query. The URL-test probe classifier reports it as the dns stage.
+var ErrAllRequestsFailed = errors.New("all DNS requests failed")
+
 const (
 	MaxMsgSize = 65535
 )
@@ -441,7 +445,7 @@ func batchExchange(ctx context.Context, clients []dnsClient, m *D.Msg) (msg *D.M
 
 	msg = fast.Wait()
 	if msg == nil {
-		err = errors.New("all DNS requests failed")
+		err = ErrAllRequestsFailed
 		if fErr := fast.Error(); fErr != nil {
 			err = fmt.Errorf("%w, first error: %w", err, fErr)
 		}

@@ -251,12 +251,24 @@ func TestAdvisoryRejectsPermissiveProbeStatus(t *testing.T) {
 		t.Run(kind, func(t *testing.T) {
 			member := newAdvisoryMember("member", 10)
 			group, _ := newAdvisoryGroup(t, kind, member)
-			if u, ok := group.(*URLTest); ok {
-				u.expectedStatus = "*"
-			} else {
-				group.(*Fallback).expectedStatus = "200,204"
+			setExpected := func(status string) {
+				if u, ok := group.(*URLTest); ok {
+					u.expectedStatus = status
+				} else {
+					group.(*Fallback).expectedStatus = status
+				}
 			}
-			require.Error(t, group.SetAdvisory(t.Context(), advisoryLease(group, "member")))
+			for _, rejected := range []string{"*", "200,204", "200-299", "302", ""} {
+				setExpected(rejected)
+				require.Error(t, group.SetAdvisory(t.Context(), advisoryLease(group, "member")), rejected)
+			}
+			for _, allowed := range []string{"204", "200"} {
+				setExpected(allowed)
+				lease := advisoryLease(group, "member")
+				require.NoError(t, group.SetAdvisory(t.Context(), lease), allowed)
+				require.True(t, group.Advisory().Active)
+				require.NoError(t, group.ClearAdvisory(lease.Revision, lease.Scope, lease.ExpectedGeneration))
+			}
 		})
 	}
 }

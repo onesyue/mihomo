@@ -57,6 +57,8 @@ func (f *Fallback) ListenPacketContext(ctx context.Context, metadata *C.Metadata
 	pc, err := proxy.ListenPacketContext(ctx, metadata)
 	if err == nil {
 		pc.AppendToChains(f)
+	} else {
+		f.onDialFailed(proxy.Type(), err, f.healthCheck)
 	}
 
 	return pc, err
@@ -175,6 +177,17 @@ func (f *Fallback) Providers() []P.ProxyProvider {
 
 func (f *Fallback) Proxies() []C.Proxy {
 	return f.GetProxies(false)
+}
+
+func (f *Fallback) URLTest(ctx context.Context, url string, expectedStatus utils.IntRanges[uint16]) (map[string]uint16, error) {
+	targetURL := url
+	if f.testUrl != "" {
+		targetURL = f.testUrl
+	}
+	if len(expectedStatus) == 0 && f.expectedStatus != "" {
+		expectedStatus, _ = utils.NewUnsignedRanges[uint16](f.expectedStatus)
+	}
+	return f.GroupBase.URLTest(ctx, targetURL, expectedStatus)
 }
 
 func NewFallback(option GroupCommonOption, fallbackOption FallbackOption, emptyFallback C.Proxy, providers []P.ProxyProvider) (*Fallback, error) {

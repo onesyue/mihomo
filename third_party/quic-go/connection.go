@@ -207,6 +207,7 @@ type Conn struct {
 	lastPacketReceivedTime monotime.Time
 	// ... and the time we sent a new ack-eliciting packet after receiving a packet.
 	firstAckElicitingPacketAfterIdleSentTime monotime.Time
+	unansweredAckElicitingSince              atomic.Int64
 	// pacingDeadline is the time when the next packet should be sent
 	pacingDeadline monotime.Time
 
@@ -1716,6 +1717,7 @@ func (c *Conn) handleUnpackedLongHeaderPacket(
 
 	c.lastPacketReceivedTime = rcvTime
 	c.firstAckElicitingPacketAfterIdleSentTime = 0
+	c.unansweredAckElicitingSince.Store(0)
 	c.keepAlivePingSent = false
 
 	if packet.hdr.Type == protocol.PacketType0RTT {
@@ -1766,6 +1768,7 @@ func (c *Conn) handleUnpackedShortHeaderPacket(
 ) (isNonProbing bool, pathChallenge *wire.PathChallengeFrame, _ error) {
 	c.lastPacketReceivedTime = rcvTime
 	c.firstAckElicitingPacketAfterIdleSentTime = 0
+	c.unansweredAckElicitingSince.Store(0)
 	c.keepAlivePingSent = false
 
 	isAckEliciting, isNonProbing, pathChallenge, err := c.handleFrames(data, destConnID, protocol.Encryption1RTT, log, rcvTime)
@@ -2776,6 +2779,7 @@ func (c *Conn) registerPackedShortHeaderPacket(p shortHeaderPacket, ecn protocol
 	}
 	if c.firstAckElicitingPacketAfterIdleSentTime.IsZero() && (len(p.StreamFrames) > 0 || ackhandler.HasAckElicitingFrames(p.Frames)) {
 		c.firstAckElicitingPacketAfterIdleSentTime = now
+		c.unansweredAckElicitingSince.Store(int64(now))
 	}
 
 	largestAcked := protocol.InvalidPacketNumber
@@ -2802,6 +2806,7 @@ func (c *Conn) sendPackedCoalescedPacket(packet *coalescedPacket, ecn protocol.E
 	for _, p := range packet.longHdrPackets {
 		if c.firstAckElicitingPacketAfterIdleSentTime.IsZero() && p.IsAckEliciting() {
 			c.firstAckElicitingPacketAfterIdleSentTime = now
+			c.unansweredAckElicitingSince.Store(int64(now))
 		}
 		largestAcked := protocol.InvalidPacketNumber
 		if p.ack != nil {
@@ -2831,6 +2836,7 @@ func (c *Conn) sendPackedCoalescedPacket(packet *coalescedPacket, ecn protocol.E
 	if p := packet.shortHdrPacket; p != nil {
 		if c.firstAckElicitingPacketAfterIdleSentTime.IsZero() && p.IsAckEliciting() {
 			c.firstAckElicitingPacketAfterIdleSentTime = now
+			c.unansweredAckElicitingSince.Store(int64(now))
 		}
 		largestAcked := protocol.InvalidPacketNumber
 		if p.Ack != nil {
@@ -3175,4 +3181,19 @@ func (c *Conn) SetRemoteAddr(addr net.Addr) {
 // Config Return current config
 func (c *Conn) Config() *Config {
 	return c.config
+}
+
+// UnansweredAckElicitingDuration reports how long the connection has been
+// waiting for any authenticated packet from the peer since sending its first
+// ack-eliciting packet after idle. Returns 0 when not awaiting a peer response.
+func (c *Conn) UnansweredAckElicitingDuration() time.Duration {
+	since := monotime.Time(c.unansweredAckElicitingSince.Load())
+	if since.IsZero() {
+		return 0
+	}
+	d := monotime.Since(since)
+	if d < 0 {
+		return 0
+	}
+	return d
 }

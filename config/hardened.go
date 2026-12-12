@@ -67,6 +67,12 @@ func applyHardenedPolicy(raw *RawConfig) {
 		raw.ExternalControllerTLS = addr
 		stripped = append(stripped, "external-controller-tls(non-loopback)")
 	}
+	if raw.DNS.Enable && raw.DNS.Listen != "" {
+		if addr, changed := loopbackOnly(raw.DNS.Listen); changed {
+			raw.DNS.Listen = addr
+			stripped = append(stripped, "dns.listen(non-loopback)")
+		}
+	}
 	if len(stripped) > 0 {
 		log.Warnln("[YueLink] privileged core: ignoring %s", strings.Join(stripped, ", "))
 	}

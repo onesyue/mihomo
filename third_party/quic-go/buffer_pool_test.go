@@ -18,6 +18,12 @@ func TestBufferPoolSizes(t *testing.T) {
 	buf2 := getLargePacketBuffer()
 	require.Equal(t, protocol.MaxLargePacketBufferSize, cap(buf2.Data))
 	require.Zero(t, buf2.Len())
+
+	buf3 := getBasicPacketBuffer()
+	require.Equal(t, basicConnReadBufferSize, cap(buf3.Data))
+	require.GreaterOrEqual(t, cap(buf3.Data), protocol.MaxPacketBufferSize+16)
+	require.Zero(t, buf3.Len())
+	buf3.Release()
 }
 
 func TestBufferPoolRelease(t *testing.T) {

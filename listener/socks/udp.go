@@ -3,11 +3,13 @@ package socks
 import (
 	"context"
 	"net"
+	"sync/atomic"
 
 	"github.com/metacubex/mihomo/adapter/inbound"
 	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/common/sockopt"
 	C "github.com/metacubex/mihomo/constant"
+	authStore "github.com/metacubex/mihomo/listener/auth"
 	LC "github.com/metacubex/mihomo/listener/config"
 	"github.com/metacubex/mihomo/log"
 	"github.com/metacubex/mihomo/transport/socks5"
@@ -16,7 +18,7 @@ import (
 type UDPListener struct {
 	packetConn net.PacketConn
 	addr       string
-	closed     bool
+	closed     atomic.Bool
 }
 
 // RawAddress implements C.Listener
@@ -31,7 +33,7 @@ func (l *UDPListener) Address() string {
 
 // Close implements C.Listener
 func (l *UDPListener) Close() error {
-	l.closed = true
+	l.closed.Store(true)
 	return l.packetConn.Close()
 }
 
@@ -40,7 +42,9 @@ func NewUDP(addr string, tunnel C.Tunnel, additions ...inbound.Addition) (*UDPLi
 }
 
 func NewUDPWithConfig(config LC.AuthServer, lc C.InboundListenConfig, tunnel C.Tunnel, additions ...inbound.Addition) (*UDPListener, error) {
+	isDefault := false
 	if len(additions) == 0 {
+		isDefault = true
 		additions = []inbound.Addition{
 			inbound.WithInName("DEFAULT-SOCKS"),
 			inbound.WithSpecialRules(""),
@@ -67,8 +71,29 @@ func NewUDPWithConfig(config LC.AuthServer, lc C.InboundListenConfig, tunnel C.T
 				if put != nil {
 					put()
 				}
-				if sl.closed {
+				if sl.closed.Load() {
 					break
+				}
+				continue
+			}
+			store := config.AuthStore
+			if store == nil {
+				store = authStore.Default
+			}
+			if isDefault || store == authStore.Default { // only apply on default listener
+				if !inbound.IsRemoteAddrDisAllowed(remoteAddr) {
+					if put != nil {
+						put()
+					}
+					continue
+				}
+				if inbound.SkipAuthRemoteAddr(remoteAddr) {
+					store = authStore.Nil
+				}
+			}
+			if store.Authenticator() != nil && !inbound.SkipAuthRemoteAddr(remoteAddr) && !isLoopbackRemoteAddr(remoteAddr) {
+				if put != nil {
+					put()
 				}
 				continue
 			}
@@ -77,6 +102,15 @@ func NewUDPWithConfig(config LC.AuthServer, lc C.InboundListenConfig, tunnel C.T
 	}()
 
 	return sl, nil
+}
+
+func isLoopbackRemoteAddr(addr net.Addr) bool {
+	m := C.Metadata{}
+	if err := m.SetRemoteAddr(addr); err != nil {
+		return false
+	}
+	ip := m.AddrPort().Addr()
+	return ip.IsValid() && ip.Unmap().IsLoopback()
 }
 
 func handleSocksUDP(pc net.PacketConn, tunnel C.Tunnel, buf []byte, put func(), addr net.Addr, additions ...inbound.Addition) {

@@ -35,6 +35,7 @@ func DialQuic(ctx context.Context, address string, opts []dialer.Option, pDialer
 			if err != nil {
 				return nil, err
 			}
+			quic.ConfigurePacketConnBuffers(unwrapPacketConn(packetConn))
 			transport := quic.Transport{
 				Conn:               packetConn,
 				ConnectionIDLength: option.ConnectionIDLength,
@@ -94,6 +95,19 @@ func (q quicNetConn) SetReadDeadline(t time.Time) error {
 
 func (q quicNetConn) SetWriteDeadline(t time.Time) error {
 	panic("should not call SetWriteDeadline on quicNetConn")
+}
+
+func unwrapPacketConn(pc net.PacketConn) net.PacketConn {
+	for pc != nil {
+		if u, ok := pc.(interface{ Upstream() any }); ok {
+			if inner, ok := u.Upstream().(net.PacketConn); ok && inner != nil && inner != pc {
+				pc = inner
+				continue
+			}
+		}
+		break
+	}
+	return pc
 }
 
 var _ net.Conn = quicNetConn{}

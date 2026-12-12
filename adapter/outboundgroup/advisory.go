@@ -242,10 +242,19 @@ func proxyPresent(proxies []C.Proxy, member C.Proxy) bool {
 	return false
 }
 
+func hasExactAdvisoryExpectedStatus(expectedStatus string) bool {
+	switch strings.TrimSpace(expectedStatus) {
+	case "200", "204":
+		return true
+	default:
+		return false
+	}
+}
+
 func (u *URLTest) Advisory() AdvisoryStatus { return u.automaticSelection.advisory() }
 func (u *URLTest) SetAdvisory(ctx context.Context, lease AdvisoryLease) error {
-	if strings.TrimSpace(u.expectedStatus) != "204" {
-		return errors.New("advisory requires an exact 204 baseline")
+	if !hasExactAdvisoryExpectedStatus(u.expectedStatus) {
+		return errors.New("advisory requires an exact 200 or 204 baseline")
 	}
 	if err := u.automaticSelection.setAdvisory(ctx, lease, u.GetProxies(false)); err != nil {
 		return err
@@ -262,8 +271,8 @@ func (u *URLTest) ClearAdvisory(revision, scope string, expectedGeneration uint6
 }
 func (f *Fallback) Advisory() AdvisoryStatus { return f.automaticSelection.advisory() }
 func (f *Fallback) SetAdvisory(ctx context.Context, lease AdvisoryLease) error {
-	if strings.TrimSpace(f.expectedStatus) != "204" {
-		return errors.New("advisory requires an exact 204 baseline")
+	if !hasExactAdvisoryExpectedStatus(f.expectedStatus) {
+		return errors.New("advisory requires an exact 200 or 204 baseline")
 	}
 	return f.automaticSelection.setAdvisory(ctx, lease, f.GetProxies(false))
 }
