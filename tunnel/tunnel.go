@@ -293,6 +293,21 @@ func isHandle(t C.Type) bool {
 	return status == Running || (status == Inner && t == C.INNER)
 }
 
+func isUDPRejectProxy(proxy C.Proxy, metadata *C.Metadata) bool {
+	current := proxy
+	for range 16 {
+		if current == nil {
+			return false
+		}
+		next := current.Unwrap(metadata, false)
+		if next == nil {
+			return current.Type() == C.Reject
+		}
+		current = next
+	}
+	return current != nil && current.Type() == C.Reject
+}
+
 func fixMetadata(metadata *C.Metadata) {
 	// first unmap dstIP
 	metadata.DstIP = metadata.DstIP.Unmap()
@@ -482,6 +497,12 @@ func handleUDPConn(packet C.PacketAdapter) {
 			if err != nil {
 				log.Warnln("[UDP] Parse metadata failed: %s", err.Error())
 				return nil, nil, err
+			}
+
+			if isUDPRejectProxy(proxy, metadata) {
+				if rejecter, ok := packet.(C.UDPRejecter); ok {
+					rejecter.RejectUDP()
+				}
 			}
 
 			dialMetadata := metadata.Pure()

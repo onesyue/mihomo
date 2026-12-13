@@ -48,8 +48,10 @@ type Listener struct {
 	tunName   string
 	addrStr   string
 
-	tunIf    tun.Tun
-	tunStack tun.Stack
+	tunIf         tun.Tun
+	tunStack      tun.Stack
+	tunWriteMu    sync.RWMutex
+	rejectLimiter *udpRejectLimiter
 
 	networkUpdateMonitor    tun.NetworkUpdateMonitor
 	defaultInterfaceMonitor tun.DefaultInterfaceMonitor
@@ -309,10 +311,18 @@ func New(options LC.Tun, tunnel C.Tunnel, additions ...inbound.Addition) (l *Lis
 		dnsAdds = append(dnsAdds, addrPort)
 	}
 
+	l = &Listener{
+		closed:        false,
+		options:       options,
+		tunName:       tunName,
+		rejectLimiter: newDefaultUDPRejectLimiter(),
+	}
+
 	h, err := sing.NewListenerHandler(sing.ListenerConfig{
-		Tunnel:    tunnel,
-		Type:      C.TUN,
-		Additions: additions,
+		Tunnel:       tunnel,
+		Type:         C.TUN,
+		Additions:    additions,
+		RejectPacket: l.rejectUDPPacket,
 	})
 	if err != nil {
 		return nil, err
@@ -325,12 +335,7 @@ func New(options LC.Tun, tunnel C.Tunnel, additions ...inbound.Addition) (l *Lis
 		Inet6Address:          options.Inet6Address,
 		DisableICMPForwarding: options.DisableICMPForwarding,
 	}
-	l = &Listener{
-		closed:  false,
-		options: options,
-		handler: handler,
-		tunName: tunName,
-	}
+	l.handler = handler
 	defer func() {
 		if p := recover(); p != nil {
 			_ = l.Close()
@@ -496,7 +501,9 @@ func New(options LC.Tun, tunnel C.Tunnel, additions ...inbound.Addition) (l *Lis
 	}
 
 	// Establish the owner immediately; every later error/panic cleanup closes it.
+	l.tunWriteMu.Lock()
 	l.tunIf = tunIf
+	l.tunWriteMu.Unlock()
 	l.dnsServerIp = dnsServerIp
 	// after tun.New sing-tun has set DNS to TUN interface
 	resolver.AddSystemDnsBlacklist(dnsServerIp...)
@@ -682,7 +689,9 @@ func parseRange[T constraints.Integer](uidRanges []ranges.Range[T], rangeList []
 
 func (l *Listener) Close() error {
 	l.closeOnce.Do(func() {
+		l.tunWriteMu.Lock()
 		l.closed = true
+		l.tunWriteMu.Unlock()
 		resolver.RemoveSystemDnsBlacklist(l.dnsServerIp...)
 		if l.autoRedirectOutputMark != 0 {
 			dialer.DefaultRoutingMark.CompareAndSwap(l.autoRedirectOutputMark, 0)

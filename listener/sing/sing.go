@@ -33,11 +33,12 @@ const UDPTimeout = 5 * time.Minute
 const ICMPTimeout = 10 * time.Second
 
 type ListenerConfig struct {
-	Tunnel     C.Tunnel
-	Type       C.Type
-	Additions  []inbound.Addition
-	UDPTimeout time.Duration
-	MuxOption  MuxOption
+	Tunnel       C.Tunnel
+	Type         C.Type
+	Additions    []inbound.Addition
+	UDPTimeout   time.Duration
+	MuxOption    MuxOption
+	RejectPacket func(src, dst netip.AddrPort, payload []byte) bool
 }
 
 type MuxOption struct {
@@ -224,6 +225,10 @@ func (h *ListenerHandler) NewPacket(ctx context.Context, key netip.AddrPort, buf
 	if h.Type != C.TUN { // make the handler-related SNAT key for not TUN listener
 		connID := fmt.Sprintf("%s:%s", h.handlerId, key)
 		cPacket.rAddr = N.NewCustomAddr(h.Type.String(), connID, cPacket.rAddr) // for tunnel's handleUDPConn
+	} else if h.RejectPacket != nil && metadata.Source.IsIP() && metadata.Destination.IsIP() {
+		cPacket.rejectFn = h.RejectPacket
+		cPacket.srcAddr = metadata.Source.AddrPort()
+		cPacket.dstAddr = metadata.Destination.AddrPort()
 	}
 	if conn, ok := common.Cast[localAddr](writer); ok { // tun does not have real inAddr
 		cPacket.lAddr = conn.LocalAddr()
@@ -268,14 +273,23 @@ func ShouldIgnorePacketError(err error) bool {
 }
 
 type packet struct {
-	writer *network.NetPacketWriter
-	mutex  *sync.Mutex
-	rAddr  net.Addr
-	lAddr  net.Addr
-	buff   *buf.Buffer
+	writer   *network.NetPacketWriter
+	mutex    *sync.Mutex
+	rAddr    net.Addr
+	lAddr    net.Addr
+	buff     *buf.Buffer
+	rejectFn func(src, dst netip.AddrPort, payload []byte) bool
+	srcAddr  netip.AddrPort
+	dstAddr  netip.AddrPort
+	rejected bool
 }
 
 func (c *packet) Data() []byte {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+	if c.buff == nil {
+		return nil
+	}
 	return c.buff.Bytes()
 }
 
@@ -303,7 +317,26 @@ func (c *packet) LocalAddr() net.Addr {
 }
 
 func (c *packet) Drop() {
-	c.buff.Release()
+	c.mutex.Lock()
+	buff := c.buff
+	c.buff = nil
+	c.mutex.Unlock()
+	if buff != nil {
+		buff.Release()
+	}
+}
+
+func (c *packet) RejectUDP() bool {
+	if c.rejectFn == nil {
+		return false
+	}
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+	if c.rejected || c.buff == nil {
+		return false
+	}
+	c.rejected = true
+	return c.rejectFn(c.srcAddr, c.dstAddr, c.buff.Bytes())
 }
 
 func (c *packet) InAddr() net.Addr {

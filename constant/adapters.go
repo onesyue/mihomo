@@ -279,6 +279,13 @@ type UDPPacketInAddr interface {
 	InAddr() net.Addr
 }
 
+// UDPRejecter is implemented by inbound UDP packets (such as TUN packets)
+// that can actively notify the local sender (e.g. via ICMP Port Unreachable)
+// when routing resolves to REJECT (as opposed to REJECT-DROP).
+type UDPRejecter interface {
+	RejectUDP() bool
+}
+
 // PacketAdapter is a UDP Packet adapter for socks/redir/tun
 type PacketAdapter interface {
 	UDPPacket
@@ -302,6 +309,14 @@ func (s *packetAdapter) Metadata() *Metadata {
 // Key is a SNAT key
 func (s *packetAdapter) Key() string {
 	return s.key
+}
+
+// RejectUDP forwards active UDP rejection to the underlying UDPPacket if supported.
+func (s *packetAdapter) RejectUDP() bool {
+	if r, ok := s.UDPPacket.(UDPRejecter); ok {
+		return r.RejectUDP()
+	}
+	return false
 }
 
 func NewPacketAdapter(packet UDPPacket, metadata *Metadata) PacketAdapter {
