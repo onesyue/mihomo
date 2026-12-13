@@ -7,6 +7,7 @@ package sniffer
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"io"
 	"net"
 	"net/netip"
@@ -457,4 +458,48 @@ func TestDispatcherMultipleSniffers(t *testing.T) {
 		}
 		assert.Equal(t, []string{"tls", "http", "quic"}, protocols)
 	})
+}
+
+func TestTCPInspectionOutcome(t *testing.T) {
+	const host = "docs.example.test"
+	cases := []struct {
+		name        string
+		input       string
+		readErr     error
+		wantFailure bool
+		wantHost    string
+	}{
+		{name: "connection closed before data", readErr: net.ErrClosed},
+		{name: "read canceled before data", readErr: context.Canceled},
+		{name: "unrecognized request", input: "not an HTTP request\r\n", wantFailure: true},
+		{name: "normal host without destination override", input: "GET / HTTP/1.1\r\nHost: " + host + "\r\n\r\n", wantHost: host},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sd, err := NewDispatcher(&Config{
+				Enable:      true,
+				ParsePureIp: true,
+				Sniffers:    map[sniffer.Type]SnifferConfig{sniffer.HTTP: {OverrideDest: false}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw := &chunkedConn{t: t, readErr: tc.readErr}
+			if tc.input != "" {
+				raw.chunks = [][]byte{[]byte(tc.input)}
+			}
+			t.Cleanup(raw.stopTimer)
+			addr := netip.MustParseAddr("192.0.2.1")
+			metadata := &C.Metadata{NetWork: C.TCP, DstIP: addr, DstPort: 80}
+			assert.Equal(t, tc.wantHost != "", sd.TCPSniff(N.NewBufferedConn(raw), metadata))
+			failures, recorded := sd.skipList.Get(metadata.AddrPort())
+			assert.Equal(t, tc.wantFailure, recorded)
+			if tc.wantFailure {
+				assert.Equal(t, uint8(1), failures)
+			}
+			assert.Equal(t, tc.wantHost, metadata.SniffHost)
+			assert.Empty(t, metadata.Host)
+			assert.Equal(t, addr, metadata.DstIP)
+		})
+	}
 }
