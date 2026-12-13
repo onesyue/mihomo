@@ -678,6 +678,7 @@ func match(metadata *C.Metadata, helper C.RuleMatchHelper) (C.Proxy, C.Rule, err
 
 	var rematchChain []string
 	for {
+		helper = helper.WithRuleHost(metadata)
 		var rematchProxy C.Proxy
 		var rematchRule C.Rule
 	GetRules:

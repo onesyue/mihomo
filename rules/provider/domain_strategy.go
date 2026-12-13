@@ -24,7 +24,7 @@ func (d *domainStrategy) Behavior() P.RuleBehavior {
 }
 
 func (d *domainStrategy) Match(metadata *C.Metadata, helper C.RuleMatchHelper) bool {
-	return d.domainSet != nil && d.domainSet.Has(metadata.RuleHost())
+	return d.domainSet != nil && d.domainSet.Has(helper.LowerRuleHost(metadata))
 }
 
 func (d *domainStrategy) Count() int {

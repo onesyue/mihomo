@@ -1,6 +1,9 @@
 package constant
 
-import "time"
+import (
+	"strings"
+	"time"
+)
 
 // Rule Type
 const (
@@ -156,6 +159,23 @@ type RuleMatchHelper struct {
 	ResolveIP     func()
 	FindProcess   func()
 	CheckPassRule func(adapterName string) bool
+
+	rawHost   string
+	lowerHost string
+}
+
+// WithRuleHost prepares the selected hostname once for a rule scan.
+func (h RuleMatchHelper) WithRuleHost(metadata *Metadata) RuleMatchHelper {
+	host := metadata.RuleHost()
+	if host != h.rawHost {
+		h.rawHost, h.lowerHost = host, strings.ToLower(host)
+	}
+	return h
+}
+
+// LowerRuleHost also serves standalone rules and metadata changed by a caller.
+func (h RuleMatchHelper) LowerRuleHost(metadata *Metadata) string {
+	return h.WithRuleHost(metadata).lowerHost
 }
 
 type RuleGroup interface {

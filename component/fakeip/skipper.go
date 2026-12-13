@@ -19,8 +19,9 @@ type Skipper struct {
 func (p *Skipper) ShouldSkipped(domain string) bool {
 	if len(p.Rules) > 0 {
 		metadata := &C.Metadata{Host: domain}
+		helper := (C.RuleMatchHelper{}).WithRuleHost(metadata)
 		for _, rule := range p.Rules {
-			if matched, action := rule.Match(metadata, C.RuleMatchHelper{}); matched {
+			if matched, action := rule.Match(metadata, helper); matched {
 				return action == UseRealIP
 			}
 		}
