@@ -417,6 +417,9 @@ func (r *Resolver) ClearCache() {
 
 func (r *Resolver) ResetConnection() {
 	if r != nil {
+		// Fence lookups from both before and during transport retirement.
+		r.ClearCache()
+		defer r.ClearCache()
 		for _, c := range r.main {
 			c.ResetConnection()
 		}
