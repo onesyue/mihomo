@@ -41,6 +41,32 @@ func TestConvertsV2Ray_normal(t *testing.T) {
 	assert.NoError(t, err)
 }
 
+func TestConvertsV2Ray_hysteria2AuthUserinfo(t *testing.T) {
+	tests := []struct {
+		name string
+		uri  string
+		auth string
+	}{
+		{"escaped password", "hysteria2://test%20%2B%2F%3A%40%23%3F%25@192.0.2.1:443/#hy2", "test +/:@#?%"},
+		{"userpass", "hy2://user:pass%20word%2B@192.0.2.1:443/#hy2", "user:pass word+"},
+		{"literal percent escape", "hy2://test%252F@192.0.2.1:443/#hy2", "test%2F"},
+		{"empty password", "hy2://user:@[2001:db8::7]:443/#hy2", "user:"},
+		{"empty username", "hy2://:pass@[2001:db8::7]:443/#hy2", ":pass"},
+		{"literal plus", "hy2://test+value@192.0.2.1:443/#hy2", "test+value"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			proxies, err := ConvertsV2Ray([]byte(tc.uri))
+			if !assert.NoError(t, err) || !assert.Len(t, proxies, 1) {
+				return
+			}
+			assert.Equal(t, tc.auth, proxies[0]["password"])
+			_, err = adapter.ParseProxy(proxies[0])
+			assert.NoError(t, err)
+		})
+	}
+}
+
 func TestConvertsV2Ray_hysteria2PortHopping(t *testing.T) {
 	uri := "hysteria2://letmein@example.com:443,5000-6000/?sni=example.com#hop"
 	proxies, err := ConvertsV2Ray([]byte(uri))
@@ -53,23 +79,63 @@ func TestConvertsV2Ray_hysteria2PortHopping(t *testing.T) {
 	assert.NoError(t, err)
 }
 
-func TestConvertsV2Ray_hysteria2RealmScheme(t *testing.T) {
-	uri := "hysteria2+realm://tok3n@rendezvous.example.com:8443/rid42?auth=letmein&stun=stun1:3478&stun=stun2:3478&sni=example.com#realm"
-	proxies, err := ConvertsV2Ray([]byte(uri))
-	assert.Nil(t, err)
-	p := proxies[0]
-	assert.Equal(t, "hysteria2", p["type"])
-	assert.Equal(t, "letmein", p["password"])
-	assert.Equal(t, map[string]any{
-		"enable":       true,
-		"server-url":   "https://rendezvous.example.com:8443",
-		"token":        "tok3n",
-		"realm-id":     "rid42",
-		"stun-servers": []string{"stun1:3478", "stun2:3478"},
-	}, p["realm-opts"])
+func TestConvertsV2Ray_hysteria2PortHoppingIPv6(t *testing.T) {
+	for _, tc := range []struct{ uri, server, port, ports string }{
+		{"hysteria2://letmein@[2001:db8::1]:443,5000-6000/?sni=example.com#hop", "2001:db8::1", "443", "443,5000-6000"},
+		{"hysteria2://letmein@[2001:db8::1]:5000-6000/?sni=example.com#range", "2001:db8::1", "5000", "5000-6000"},
+		{"hysteria2://letmein@[fe80::1%25eth0]:443,5000-6000/?sni=example.com#zone", "fe80::1%eth0", "443", "443,5000-6000"},
+	} {
+		proxies, err := ConvertsV2Ray([]byte(tc.uri))
+		if !assert.NoError(t, err) || !assert.Len(t, proxies, 1) {
+			continue
+		}
+		assert.Equal(t, tc.server, proxies[0]["server"])
+		assert.Equal(t, tc.port, proxies[0]["port"])
+		assert.Equal(t, tc.ports, proxies[0]["ports"])
 
-	_, err = adapter.ParseProxy(p)
-	assert.NoError(t, err)
+		_, err = adapter.ParseProxy(proxies[0])
+		assert.NoError(t, err)
+	}
+}
+
+func TestConvertsV2Ray_hysteria2IPv6Defaults(t *testing.T) {
+	for _, uri := range []string{"hy2://[2001:db8::7]/#plain", "hy2://@[2001:db8::7]:443/#empty"} {
+		proxies, err := ConvertsV2Ray([]byte(uri))
+		if !assert.NoError(t, err) || !assert.Len(t, proxies, 1) {
+			continue
+		}
+		assert.Equal(t, "2001:db8::7", proxies[0]["server"])
+		assert.Equal(t, "443", proxies[0]["port"])
+		assert.NotContains(t, proxies[0], "ports")
+		assert.NotContains(t, proxies[0], "password")
+	}
+}
+
+func TestConvertsV2Ray_hysteria2RealmScheme(t *testing.T) {
+	for _, tc := range []struct{ user, id, queryAuth, token, realmID, password string }{
+		{"tok3n", "rid42", "letmein", "tok3n", "rid42", "letmein"},
+		{"tok%3A%2542", "rid%2F42", "let%2Bmein", "tok:%42", "rid/42", "let+mein"},
+	} {
+		uri := "hysteria2+realm://" + tc.user + "@rendezvous.example.com:8443/" + tc.id +
+			"?auth=" + tc.queryAuth + "&stun=stun1:3478&stun=stun2:3478&sni=example.com#realm"
+		proxies, err := ConvertsV2Ray([]byte(uri))
+		if !assert.NoError(t, err) || !assert.Len(t, proxies, 1) {
+			continue
+		}
+		p := proxies[0]
+		assert.Equal(t, "hysteria2", p["type"])
+		assert.Equal(t, tc.password, p["password"])
+		assert.Equal(t, map[string]any{
+			"enable":       true,
+			"server-url":   "https://rendezvous.example.com:8443",
+			"token":        tc.token,
+			"realm-id":     tc.realmID,
+			"stun-servers": []string{"stun1:3478", "stun2:3478"},
+		}, p["realm-opts"])
+
+		_, err = adapter.ParseProxy(p)
+		assert.NoError(t, err)
+	}
 }
 
 func TestConvertsV2RayMieru(t *testing.T) {
