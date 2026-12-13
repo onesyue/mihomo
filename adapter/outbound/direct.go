@@ -3,6 +3,9 @@ package outbound
 import (
 	"context"
 	"fmt"
+	"net"
+	"net/netip"
+	"runtime"
 
 	"github.com/metacubex/mihomo/component/dialer"
 	"github.com/metacubex/mihomo/component/loopback"
@@ -42,11 +45,27 @@ func (d *Direct) ListenPacketContext(ctx context.Context, metadata *C.Metadata) 
 	if err := d.ResolveUDP(ctx, metadata); err != nil {
 		return nil, err
 	}
-	pc, err := dialer.NewDialer(d.DialOptions()...).ListenPacket(ctx, "udp", "", metadata.AddrPort())
+	pc, err := listenDirectPacket(ctx, dialer.NewDialer(d.DialOptions()...), metadata)
 	if err != nil {
 		return nil, err
 	}
 	return d.loopBack.NewPacketConn(NewPacketConn(pc, d)), nil
+}
+
+func listenDirectPacket(ctx context.Context, packetDialer C.Dialer, metadata *C.Metadata) (net.PacketConn, error) {
+	dest := metadata.AddrPort()
+	pc, err := packetDialer.ListenPacket(ctx, "udp", "", dest)
+	if err != nil {
+		return nil, err
+	}
+	if runtime.GOOS == "darwin" || runtime.GOOS == "ios" {
+		if addr, ok := pc.LocalAddr().(interface{ AddrPort() netip.AddrPort }); ok && addr.AddrPort().Port() == metadata.SrcPort {
+			// Reserve the source port until the kernel has chosen a distinct outbound port.
+			defer pc.Close()
+			return packetDialer.ListenPacket(ctx, "udp", "", dest)
+		}
+	}
+	return pc, nil
 }
 
 func (d *Direct) ResolveUDP(ctx context.Context, metadata *C.Metadata) error {
