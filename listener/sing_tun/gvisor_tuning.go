@@ -53,13 +53,16 @@ func gvisorBufferProfile() bufferProfile {
 func bufferProfileFor(goos string) bufferProfile {
 	switch goos {
 	case "ios":
-		// The packet-tunnel extension has a separate, tighter memory budget.
-		// Both send and receive queues can consume memory up to their limits;
-		// the per-connection cap is not a whole-process RSS bound.
-		return bufferProfile{min: 4 << 10, def: 128 << 10, max: 256 << 10, tierTag: "ios"}
+		// The packet-tunnel extension runs under Apple's ~50 MiB memory ceiling
+		// (with Hysteria2 separately clamped to 8/16 MiB). 256 KiB / 1 MiB lifts
+		// the 200 ms single-stream TCP BDP ceiling from ~10.2 Mbps to ~41 Mbps
+		// without pre-reserving per-connection memory; both send and receive
+		// queues auto-tune symmetrically within this cap.
+		return bufferProfile{min: 4 << 10, def: 256 << 10, max: 1 << 20, tierTag: "ios"}
 	case "android":
-		// Shares the normal app process; retain the larger mobile budget.
-		return bufferProfile{min: 4 << 10, def: 256 << 10, max: 1 << 20, tierTag: "android"}
+		// Shares the normal app process budget; align with desktop (512 KiB /
+		// 4 MiB) so high-RTT WAN TCP streams are not capped at ~40 Mbps.
+		return bufferProfile{min: 4 << 10, def: 512 << 10, max: 4 << 20, tierTag: "android"}
 	default:
 		// Retain the desktop profile, including the self-heal fallback to
 		// stack: gvisor. The TCP half of stack: mixed uses system buffers.

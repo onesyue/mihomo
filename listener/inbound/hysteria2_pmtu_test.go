@@ -13,13 +13,15 @@ import (
 )
 
 // Keep the actual TLS, Salamander, authentication and HTTP/HTTPS transports.
-// This UDP relay only models a router dropping oversized DF datagrams in both
-// directions. The limits are the UDP budgets of 1280-byte IPv4/IPv6 paths.
+// This UDP relay models a constrained 1450-byte relay/PPPoE path dropping
+// oversized DF datagrams in both directions (1450 - 28 IPv4/UDP = 1422,
+// 1450 - 48 IPv6/UDP = 1402). With outbound InitialPacketSize=1350 and
+// DisablePathMTUDiscovery=true, client datagrams stay at <=1358 bytes on wire.
 func TestInboundHysteria2_MinimumPathMTU(t *testing.T) {
 	for _, test := range []struct {
 		name    string
 		maximum int
-	}{{"IPv4", 1252}, {"IPv6", 1232}} {
+	}{{"IPv4", 1422}, {"IPv6", 1402}} {
 		t.Run(test.name, func(t *testing.T) {
 			testInboundHysteria2(t, inbound.Hysteria2Option{
 				Certificate: tlsCertificate, PrivateKey: tlsPrivateKey,

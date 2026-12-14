@@ -30,11 +30,17 @@ import (
 const minHopInterval = 5
 const defaultHopInterval = 30
 
+// hy2QuicInitialPacketSize caps QUIC datagrams below cloud relay NICs with
+// eth0 maxmtu 1450 and PPPoE 1492 links even after outer Salamander/Gecko
+// obfuscation (<=32 B) and IPv6/UDP headers (48 B): 1350 + 32 + 48 = 1430 <= 1440 < 1450.
+const hy2QuicInitialPacketSize uint16 = 1350
+
 type Hysteria2 struct {
 	*Base
 
 	option         *Hysteria2Option
 	client         *hysteria2.Client
+	quicConfig     *quic.Config
 	activeQuicConn atomic.Pointer[quic.Conn]
 }
 
@@ -233,9 +239,12 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
 	option.UdpMTU = normalizeHY2UDPMTU(option.UdpMTU)
 
 	quicConfig := &quic.Config{
-		// RFC 9000 minimum: allow a 1280-byte path with obfuscation overhead.
-		// Native PMTUD can increase the datagram size after the handshake.
-		InitialPacketSize:              1200,
+		// Clamp QUIC datagrams to 1350 bytes and disable DPLPMTUD: cloud relay
+		// hops with eth0 maxmtu 1450 (and PPPoE 1492 links) fragment 1452-byte
+		// PMTUD probes instead of dropping them, so landing nodes ACK the
+		// reassembled probe and lock data traffic into continuous IP fragmentation.
+		InitialPacketSize:              hy2QuicInitialPacketSize,
+		DisablePathMTUDiscovery:        true,
 		InitialStreamReceiveWindow:     option.InitialStreamReceiveWindow,
 		MaxStreamReceiveWindow:         option.MaxStreamReceiveWindow,
 		InitialConnectionReceiveWindow: option.InitialConnectionReceiveWindow,
@@ -280,7 +289,17 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
 				}
 				return pc, nil
 			})
-			pc, qc, err := common.DialQuic(ctx, addr, outbound.DialOptions(), wrappedDialer, tlsCfg, cfg, common.DialQuicOption{Early: early})
+			dialCfg := cfg
+			if dialCfg == nil {
+				dialCfg = quicConfig
+			}
+			if !dialCfg.DisablePathMTUDiscovery || dialCfg.InitialPacketSize != hy2QuicInitialPacketSize {
+				cloned := dialCfg.Clone()
+				cloned.InitialPacketSize = hy2QuicInitialPacketSize
+				cloned.DisablePathMTUDiscovery = true
+				dialCfg = cloned
+			}
+			pc, qc, err := common.DialQuic(ctx, addr, outbound.DialOptions(), wrappedDialer, tlsCfg, dialCfg, common.DialQuicOption{Early: early})
 			if err == nil && qc != nil {
 				outbound.activeQuicConn.Store(qc)
 			}
@@ -373,6 +392,11 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
 	if err != nil {
 		return nil, err
 	}
+	// sing-quic's hysteria2.NewClient unconditionally resets
+	// quicConfig.DisablePathMTUDiscovery = false on windows/linux/android/darwin;
+	// restore true on the shared *quic.Config so PMTUD stays disabled on every OS.
+	quicConfig.DisablePathMTUDiscovery = true
+	outbound.quicConfig = quicConfig
 	outbound.client = client
 
 	return outbound, nil

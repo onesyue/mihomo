@@ -52,6 +52,177 @@ func TestNormalizeHY2UDPMTU(t *testing.T) {
 	}
 }
 
+func TestHY2QuicConfigDisablesPMTUDAndFitsRelay1450MTU(t *testing.T) {
+	const (
+		relayMaxMTU        = 1450
+		safeWireCeiling    = 1440
+		maxOuterObfsHeader = 32 // Salamander 8 B / Gecko + future framing headroom
+		ipv6UDPHeader      = 48 // 40 B IPv6 + 8 B UDP
+	)
+
+	for _, tc := range []struct {
+		name string
+		obfs string
+	}{
+		{name: "plain", obfs: ""},
+		{name: "salamander", obfs: "salamander"},
+		{name: "gecko", obfs: "gecko"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opt := Hysteria2Option{
+				Name:           "hy2-mtu-" + tc.name,
+				Server:         "127.0.0.1",
+				Port:           443,
+				Password:       "pass-secret",
+				SkipCertVerify: true,
+			}
+			if tc.obfs != "" {
+				opt.Obfs = tc.obfs
+				opt.ObfsPassword = "obfs-secret"
+			}
+			out, err := NewHysteria2(opt)
+			require.NoError(t, err)
+			defer out.Close()
+
+			require.NotNil(t, out.quicConfig)
+			require.True(t, out.quicConfig.DisablePathMTUDiscovery, "NewHysteria2 must keep DisablePathMTUDiscovery=true after sing-quic NewClient")
+			require.Equal(t, uint16(1350), out.quicConfig.InitialPacketSize)
+			worstCaseWire := int(out.quicConfig.InitialPacketSize) + maxOuterObfsHeader + ipv6UDPHeader
+			require.LessOrEqual(t, worstCaseWire, safeWireCeiling)
+			require.Less(t, worstCaseWire, relayMaxMTU)
+		})
+	}
+
+	// End-to-end verification: stream 256 KiB over Salamander and ensure no
+	// client->server UDP datagram ever probes past 1350 + 8B Salamander salt.
+	echoLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer echoLn.Close()
+	go func() {
+		for {
+			c, err := echoLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.Copy(conn, conn)
+			}(c)
+		}
+	}()
+	echoAddr := netip.MustParseAddrPort(echoLn.Addr().String())
+
+	cert := generateSelfSignedTLS(t)
+	srvUDP, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	require.NoError(t, err)
+	defer srvUDP.Close()
+
+	svc, err := hysteria2.NewService[string](hysteria2.ServiceOptions{
+		Context:            context.Background(),
+		Logger:             log.SingLogger,
+		SalamanderPassword: "obfs-secret",
+		TLSConfig:          &tls.Config{Certificates: []tls.Certificate{cert}},
+		QUICConfig: &quic.Config{
+			InitialPacketSize:       1350,
+			DisablePathMTUDiscovery: true,
+			MaxIdleTimeout:          30 * time.Second,
+		},
+		UDPTimeout: 30 * time.Second,
+		Handler:    localEchoHY2Handler{},
+		UdpMTU:     defaultHY2UDPMTU,
+	})
+	require.NoError(t, err)
+	svc.UpdateUsers([]string{"u1"}, []string{"pass-secret"})
+	require.NoError(t, svc.Start(srvUDP))
+	defer svc.Close()
+
+	front, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	require.NoError(t, err)
+	back, err := net.DialUDP("udp4", nil, srvUDP.LocalAddr().(*net.UDPAddr))
+	require.NoError(t, err)
+	var maxClientUDP atomic.Int64
+	var clientAddr atomic.Pointer[net.UDPAddr]
+	var relayWG sync.WaitGroup
+	relayWG.Add(2)
+	go func() {
+		defer relayWG.Done()
+		buf := make([]byte, 65535)
+		for {
+			n, src, rerr := front.ReadFromUDP(buf)
+			if rerr != nil {
+				return
+			}
+			for {
+				cur := maxClientUDP.Load()
+				if int64(n) <= cur || maxClientUDP.CompareAndSwap(cur, int64(n)) {
+					break
+				}
+			}
+			addrCopy := *src
+			clientAddr.Store(&addrCopy)
+			_, _ = back.Write(buf[:n])
+		}
+	}()
+	go func() {
+		defer relayWG.Done()
+		buf := make([]byte, 65535)
+		for {
+			n, rerr := back.Read(buf)
+			if rerr != nil {
+				return
+			}
+			if dst := clientAddr.Load(); dst != nil {
+				_, _ = front.WriteToUDP(buf[:n], dst)
+			}
+		}
+	}()
+	defer func() {
+		_ = front.Close()
+		_ = back.Close()
+		relayWG.Wait()
+	}()
+
+	relayAP := front.LocalAddr().(*net.UDPAddr).AddrPort()
+	out, err := NewHysteria2(Hysteria2Option{
+		Name:           "hy2-wire-mtu-test",
+		Server:         relayAP.Addr().String(),
+		Port:           int(relayAP.Port()),
+		Password:       "pass-secret",
+		Obfs:           "salamander",
+		ObfsPassword:   "obfs-secret",
+		SkipCertVerify: true,
+		SNI:            "localhost",
+	})
+	require.NoError(t, err)
+	defer out.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, err := out.DialContext(ctx, &C.Metadata{
+		NetWork: C.TCP,
+		DstIP:   echoAddr.Addr(),
+		DstPort: echoAddr.Port(),
+	})
+	require.NoError(t, err)
+	defer conn.Close()
+
+	payload := bytes.Repeat([]byte("hy2-no-frag-1450!"), 16384) // ~278 KiB across >200 QUIC packets
+	errCh := make(chan error, 1)
+	go func() {
+		_, werr := conn.Write(payload)
+		errCh <- werr
+	}()
+	echoed := make([]byte, len(payload))
+	_, err = io.ReadFull(conn, echoed)
+	require.NoError(t, err)
+	require.NoError(t, <-errCh)
+	require.Equal(t, payload, echoed)
+
+	observedMaxUDP := int(maxClientUDP.Load())
+	require.Equal(t, int(hy2QuicInitialPacketSize)+salamanderSaltLen, observedMaxUDP, "client QUIC datagrams must stay clamped at 1350 + 8B Salamander without PMTUD probing to 1452")
+	require.Less(t, observedMaxUDP+ipv6UDPHeader, relayMaxMTU)
+}
+
 type staticPacketDialer struct {
 	pc net.PacketConn
 }
