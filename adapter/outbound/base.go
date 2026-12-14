@@ -405,6 +405,12 @@ func (p *autoCloseProxyAdapter) SupportsSafeDialRetry() bool {
 	return ok && proof.SupportsSafeDialRetry()
 }
 
+func (p *autoCloseProxyAdapter) ResetTransport() {
+	if resetter, ok := p.ProxyAdapter.(C.TransportResetter); ok {
+		resetter.ResetTransport()
+	}
+}
+
 func (p *autoCloseProxyAdapter) Close() error {
 	p.closeOnce.Do(func() {
 		log.Debugln("Closing outdated proxy [%s]", p.Name())

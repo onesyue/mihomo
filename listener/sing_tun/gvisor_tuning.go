@@ -54,11 +54,11 @@ func bufferProfileFor(goos string) bufferProfile {
 	switch goos {
 	case "ios":
 		// The packet-tunnel extension runs under Apple's ~50 MiB memory ceiling
-		// (with Hysteria2 separately clamped to 8/16 MiB). 256 KiB / 1 MiB lifts
-		// the 200 ms single-stream TCP BDP ceiling from ~10.2 Mbps to ~41 Mbps
-		// without pre-reserving per-connection memory; both send and receive
-		// queues auto-tune symmetrically within this cap.
-		return bufferProfile{min: 4 << 10, def: 256 << 10, max: 1 << 20, tierTag: "ios"}
+		// (with Hysteria2 separately clamped to 6/12 MiB). 256 KiB / 512 KiB
+		// keeps multi-stream bursts safely below the iOS Jetsam ceiling while
+		// maintaining ~82 Mbps single-stream TCP BDP at 50 ms RTT (~20.5 Mbps
+		// at 200 ms RTT) without pre-reserving per-connection memory.
+		return bufferProfile{min: 4 << 10, def: 256 << 10, max: 512 << 10, tierTag: "ios"}
 	case "android":
 		// Shares the normal app process budget; align with desktop (512 KiB /
 		// 4 MiB) so high-RTT WAN TCP streams are not capped at ~40 Mbps.

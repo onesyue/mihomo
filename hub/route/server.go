@@ -251,6 +251,7 @@ func prepareHTTPServer(cfg *Config, generation uint64) *managedServer {
 	}
 	lc := inbound.NewListenConfig()
 	lc.SetRouteMark(cfg.RoutingMark)
+	lc.SetMultipathTCP(false)
 	listener, err := lc.Listen(context.Background(), "tcp", cfg.Addr)
 	if err != nil {
 		log.Errorln("External controller listen error: %s", err)
@@ -280,6 +281,7 @@ func prepareTLSServer(cfg *Config, generation uint64) *managedServer {
 
 	lc := inbound.NewListenConfig()
 	lc.SetRouteMark(cfg.RoutingMark)
+	lc.SetMultipathTCP(false)
 	rawListener, err := lc.Listen(context.Background(), "tcp", cfg.TLSAddr)
 	if err != nil {
 		log.Errorln("External controller tls listen error: %s", err)

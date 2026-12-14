@@ -83,6 +83,16 @@ func (s *SingMux) ProxyInfo() C.ProxyInfo {
 	return info
 }
 
+// ResetTransport implements C.TransportResetter
+func (s *SingMux) ResetTransport() {
+	if s.client != nil {
+		s.client.Reset()
+	}
+	if resetter, ok := s.ProxyAdapter.(C.TransportResetter); ok {
+		resetter.ResetTransport()
+	}
+}
+
 // Close implements C.ProxyAdapter
 func (s *SingMux) Close() error {
 	if s.client != nil {

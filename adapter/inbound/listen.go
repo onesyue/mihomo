@@ -37,7 +37,9 @@ func MPTCP() bool {
 }
 
 type ListenConfig struct {
-	routeMark int
+	routeMark        int
+	hasMPTCPOverride bool
+	mptcp            bool
 }
 
 func NewListenConfig() *ListenConfig {
@@ -48,10 +50,19 @@ func (l *ListenConfig) SetRouteMark(mark int) {
 	l.routeMark = mark
 }
 
+func (l *ListenConfig) SetMultipathTCP(open bool) {
+	l.hasMPTCPOverride = true
+	l.mptcp = open
+}
+
 func (l ListenConfig) newListenConfig() *tfo.ListenConfig {
 	lc := tfo.ListenConfig{DisableTFO: !Tfo()}
 	keepalive.SetNetListenConfig(&lc.ListenConfig)
-	mptcp.SetNetListenConfig(&lc.ListenConfig, MPTCP())
+	enableMPTCP := MPTCP()
+	if l.hasMPTCPOverride {
+		enableMPTCP = l.mptcp
+	}
+	mptcp.SetNetListenConfig(&lc.ListenConfig, enableMPTCP)
 	lc.Control = func(network, address string, c syscall.RawConn) error {
 		if l.routeMark != 0 {
 			err := sockopt.RawConnMark(c, l.routeMark)

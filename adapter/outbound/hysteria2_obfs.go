@@ -4,6 +4,9 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
+	"encoding/binary"
+	"errors"
+	randv2 "math/rand/v2"
 	"net"
 	"net/netip"
 	"sync"
@@ -32,6 +35,17 @@ const (
 
 	salamanderSaltLen = 8
 	salamanderBufSize = 2048
+
+	geckoFragmentFlag         = 0x80
+	geckoHeaderLen            = 5
+	geckoMinChunks            = 2
+	geckoMaxChunks            = 8
+	geckoMaxOnWireSize        = salamanderBufSize
+	geckoDefaultMinPacketSize = 512
+	geckoDefaultMaxPacketSize = 1200
+	geckoReassemblyTTL        = 8 * time.Second
+	geckoMaxReassembly        = 64
+	geckoMaxPerSource         = 8
 )
 
 // hy2DeadPathTimeout bounds how long an active QUIC session may keep sending
@@ -53,6 +67,19 @@ func normalizeHY2UDPMTU(mtu int) int {
 	return mtu
 }
 
+func normalizeGeckoPacketSizes(minPacketSize, maxPacketSize int) (int, int, error) {
+	if minPacketSize == 0 {
+		minPacketSize = geckoDefaultMinPacketSize
+	}
+	if maxPacketSize == 0 {
+		maxPacketSize = geckoDefaultMaxPacketSize
+	}
+	if minPacketSize <= 0 || minPacketSize > maxPacketSize || maxPacketSize > geckoMaxOnWireSize {
+		return 0, 0, errors.New("gecko: invalid packet size range")
+	}
+	return minPacketSize, maxPacketSize, nil
+}
+
 func unwrapHY2RawPacketConn(pc net.PacketConn) net.PacketConn {
 	for pc != nil {
 		switch v := pc.(type) {
@@ -72,6 +99,16 @@ func unwrapHY2RawPacketConn(pc net.PacketConn) net.PacketConn {
 				continue
 			}
 		case *salamanderPacketConnUDP:
+			if v.PacketConn != nil && v.PacketConn != pc {
+				pc = v.PacketConn
+				continue
+			}
+		case *geckoPacketConn:
+			if v.PacketConn != nil && v.PacketConn != pc {
+				pc = v.PacketConn
+				continue
+			}
+		case *geckoPacketConnUDP:
 			if v.PacketConn != nil && v.PacketConn != pc {
 				pc = v.PacketConn
 				continue
@@ -225,6 +262,326 @@ func (s *salamanderPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 		return 0, err
 	}
 	return len(p), nil
+}
+
+type geckoReassemblyKey struct {
+	addr  string
+	msgID uint8
+}
+
+type geckoReassemblyEntry struct {
+	chunks   [][]byte
+	received int
+	total    uint8
+	deadline time.Time
+}
+
+type geckoPacketConn struct {
+	net.PacketConn
+	salamander    salamanderPacketConn
+	minPacketSize int
+	maxPacketSize int
+	msgIDCounter  atomic.Uint32
+
+	frameWriteMu  sync.Mutex
+	frameWriteBuf [salamanderBufSize]byte
+
+	reassemblyMu sync.Mutex
+	reassembly   map[geckoReassemblyKey]*geckoReassemblyEntry
+	perSource    map[string]int
+	lastSweep    time.Time
+}
+
+// geckoPacketConnUDP exposes SetReadBuffer, SetWriteBuffer and SyscallConn
+// (for kernel UDP buffer sizing and DF / PMTUD setup) while deliberately NOT
+// implementing quic.OOBCapablePacketConn so GSO stays disabled and every packet
+// passes through Gecko + Salamander obfuscation.
+type geckoPacketConnUDP struct {
+	*geckoPacketConn
+	udp udpSocketControlConn
+}
+
+func (c *geckoPacketConnUDP) SetReadBuffer(bytes int) error {
+	return c.udp.SetReadBuffer(bytes)
+}
+
+func (c *geckoPacketConnUDP) SetWriteBuffer(bytes int) error {
+	return c.udp.SetWriteBuffer(bytes)
+}
+
+func (c *geckoPacketConnUDP) SyscallConn() (syscall.RawConn, error) {
+	return c.udp.SyscallConn()
+}
+
+func (c *geckoPacketConnUDP) LocalAddr() net.Addr {
+	return c.udp.LocalAddr()
+}
+
+func wrapGeckoPacketConn(pc net.PacketConn, password []byte, minPacketSize, maxPacketSize int) net.PacketConn {
+	minPkt, maxPkt, err := normalizeGeckoPacketSizes(minPacketSize, maxPacketSize)
+	if err != nil {
+		minPkt = geckoDefaultMinPacketSize
+		maxPkt = geckoDefaultMaxPacketSize
+	}
+
+	readKeyInput := make([]byte, len(password)+salamanderSaltLen)
+	copy(readKeyInput, password)
+	writeKeyInput := make([]byte, len(password)+salamanderSaltLen)
+	copy(writeKeyInput, password)
+
+	base := &geckoPacketConn{
+		PacketConn: pc,
+		salamander: salamanderPacketConn{
+			PacketConn:    pc,
+			pskLen:        len(password),
+			readKeyInput:  readKeyInput,
+			writeKeyInput: writeKeyInput,
+		},
+		minPacketSize: minPkt,
+		maxPacketSize: maxPkt,
+		reassembly:    make(map[geckoReassemblyKey]*geckoReassemblyEntry),
+		perSource:     make(map[string]int),
+		lastSweep:     time.Now(),
+	}
+	if udp, ok := unwrapHY2RawPacketConn(pc).(udpSocketControlConn); ok {
+		return &geckoPacketConnUDP{
+			geckoPacketConn: base,
+			udp:             udp,
+		}
+	}
+	return base
+}
+
+func (g *geckoPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if p[0]&geckoFragmentFlag == 0 {
+		return g.salamander.WriteTo(p, addr)
+	}
+	return g.writeFragmented(p, addr)
+}
+
+func (g *geckoPacketConn) writeFragmented(p []byte, addr net.Addr) (int, error) {
+	chunks := geckoMinChunks + randv2.IntN(geckoMaxChunks-geckoMinChunks+1)
+	chunkSize := len(p) / chunks
+	msgID := uint8(g.msgIDCounter.Add(1))
+
+	g.frameWriteMu.Lock()
+	defer g.frameWriteMu.Unlock()
+
+	for i := 0; i < chunks; i++ {
+		start := i * chunkSize
+		end := len(p)
+		if i < chunks-1 {
+			end = start + chunkSize
+		}
+		chunk := p[start:end]
+		padLen := g.randomPadLen(len(chunk))
+		frameLen := geckoHeaderLen + int(padLen) + len(chunk)
+		frame := g.frameWriteBuf[:]
+		if frameLen > len(frame) {
+			frame = make([]byte, frameLen)
+		} else {
+			frame = frame[:frameLen]
+		}
+		frame[0] = geckoFragmentFlag
+		frame[1] = msgID
+		frame[2] = byte(i)<<4 | byte(chunks)&0x0f
+		binary.BigEndian.PutUint16(frame[3:5], padLen)
+		if padLen > 0 {
+			if _, err := rand.Read(frame[geckoHeaderLen : geckoHeaderLen+int(padLen)]); err != nil {
+				return 0, err
+			}
+		}
+		copy(frame[geckoHeaderLen+int(padLen):], chunk)
+		if _, err := g.salamander.WriteTo(frame, addr); err != nil {
+			return 0, err
+		}
+	}
+	return len(p), nil
+}
+
+func (g *geckoPacketConn) randomPadLen(chunkLen int) uint16 {
+	base := salamanderSaltLen + geckoHeaderLen + chunkLen
+	lo := g.minPacketSize
+	if base > lo {
+		lo = base
+	}
+	if lo > g.maxPacketSize {
+		return 0
+	}
+	return uint16(lo - base + randv2.IntN(g.maxPacketSize-lo+1))
+}
+
+func (g *geckoPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	s := &g.salamander
+	s.readMu.Lock()
+	defer s.readMu.Unlock()
+
+	for {
+		n, addr, err := s.PacketConn.ReadFrom(s.readBuf[:])
+		if n <= salamanderSaltLen {
+			if err != nil {
+				return 0, addr, err
+			}
+			continue
+		}
+		copy(s.readKeyInput[s.pskLen:], s.readBuf[:salamanderSaltLen])
+		key := blake2b.Sum256(s.readKeyInput)
+		rawLen := n - salamanderSaltLen
+		firstByte := s.readBuf[salamanderSaltLen] ^ key[0]
+
+		// 1-RTT QUIC short-header fast path: XOR directly into caller buffer p
+		// with zero intermediate copies and zero heap allocations.
+		if firstByte&geckoFragmentFlag == 0 {
+			payloadLen := rawLen
+			if payloadLen > len(p) {
+				payloadLen = len(p)
+			}
+			xorSalamanderBlocks(p[:payloadLen], s.readBuf[salamanderSaltLen:salamanderSaltLen+payloadLen], &key)
+			return payloadLen, addr, err
+		}
+
+		// Valid Gecko fragments start with exactly 0x80; drop unfragmented long
+		// headers or truncated frames before decrypting the remainder.
+		if firstByte != geckoFragmentFlag || rawLen < geckoHeaderLen {
+			if err != nil {
+				return 0, addr, err
+			}
+			continue
+		}
+
+		frame := s.readBuf[salamanderSaltLen:n]
+		xorSalamanderBlocks(frame, frame, &key)
+
+		msgID := frame[1]
+		chunkIdx := frame[2] >> 4
+		totalChunks := frame[2] & 0x0f
+		padLen := binary.BigEndian.Uint16(frame[3:5])
+		if totalChunks < geckoMinChunks || totalChunks > geckoMaxChunks || chunkIdx >= totalChunks {
+			if err != nil {
+				return 0, addr, err
+			}
+			continue
+		}
+		payloadStart := geckoHeaderLen + int(padLen)
+		if payloadStart > rawLen {
+			if err != nil {
+				return 0, addr, err
+			}
+			continue
+		}
+
+		out, ready := g.acceptChunk(addr, msgID, chunkIdx, totalChunks, frame[payloadStart:rawLen])
+		if !ready {
+			if err != nil {
+				return 0, addr, err
+			}
+			continue
+		}
+		return copy(p, out), addr, err
+	}
+}
+
+func (g *geckoPacketConn) acceptChunk(addr net.Addr, msgID, chunkIdx, totalChunks uint8, payload []byte) ([]byte, bool) {
+	addrString := ""
+	if addr != nil {
+		addrString = addr.String()
+	}
+	key := geckoReassemblyKey{addr: addrString, msgID: msgID}
+
+	g.reassemblyMu.Lock()
+	defer g.reassemblyMu.Unlock()
+
+	now := time.Now()
+	if now.Sub(g.lastSweep) >= geckoReassemblyTTL/2 {
+		g.sweepExpiredLocked(now)
+	}
+
+	entry, loaded := g.reassembly[key]
+	if !loaded {
+		if g.perSource[addrString] >= geckoMaxPerSource {
+			return nil, false
+		}
+		if len(g.reassembly) >= geckoMaxReassembly {
+			g.evictOldestLocked()
+		}
+		entry = &geckoReassemblyEntry{
+			chunks:   make([][]byte, totalChunks),
+			total:    totalChunks,
+			deadline: now.Add(geckoReassemblyTTL),
+		}
+		g.reassembly[key] = entry
+		g.perSource[addrString]++
+	} else if entry.total != totalChunks {
+		return nil, false
+	}
+	if int(chunkIdx) >= len(entry.chunks) || entry.chunks[chunkIdx] != nil {
+		return nil, false
+	}
+	payloadCopy := make([]byte, len(payload))
+	copy(payloadCopy, payload)
+	entry.chunks[chunkIdx] = payloadCopy
+	entry.received++
+	if entry.received < int(entry.total) {
+		return nil, false
+	}
+	totalLen := 0
+	for _, chunk := range entry.chunks {
+		totalLen += len(chunk)
+	}
+	out := make([]byte, totalLen)
+	off := 0
+	for _, chunk := range entry.chunks {
+		off += copy(out[off:], chunk)
+	}
+	g.dropEntryLocked(key)
+	return out, true
+}
+
+func (g *geckoPacketConn) dropEntryLocked(key geckoReassemblyKey) {
+	if _, loaded := g.reassembly[key]; !loaded {
+		return
+	}
+	delete(g.reassembly, key)
+	g.perSource[key.addr]--
+	if g.perSource[key.addr] <= 0 {
+		delete(g.perSource, key.addr)
+	}
+}
+
+func (g *geckoPacketConn) evictOldestLocked() {
+	var oldestKey geckoReassemblyKey
+	var oldestDeadline time.Time
+	first := true
+	for key, entry := range g.reassembly {
+		if first || entry.deadline.Before(oldestDeadline) {
+			oldestKey = key
+			oldestDeadline = entry.deadline
+			first = false
+		}
+	}
+	if !first {
+		g.dropEntryLocked(oldestKey)
+	}
+}
+
+func (g *geckoPacketConn) sweepExpiredLocked(now time.Time) {
+	for key, entry := range g.reassembly {
+		if now.After(entry.deadline) {
+			g.dropEntryLocked(key)
+		}
+	}
+	g.lastSweep = now
+}
+
+func (g *geckoPacketConn) Close() error {
+	g.reassemblyMu.Lock()
+	clear(g.reassembly)
+	clear(g.perSource)
+	g.reassemblyMu.Unlock()
+	return g.PacketConn.Close()
 }
 
 type hy2HandshakeStreamConn struct {

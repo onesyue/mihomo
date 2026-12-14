@@ -119,6 +119,28 @@ func (t *PoolClient) getClient(udp bool) Client {
 	}
 }
 
+func (t *PoolClient) Reset() {
+	t.resetList(&t.tcpClients, &t.tcpClientsMutex)
+	t.resetList(&t.udpClients, &t.udpClientsMutex)
+}
+
+func (t *PoolClient) resetList(clients *list.List[Client], mu *sync.Mutex) {
+	mu.Lock()
+	var evicted []Client
+	for it := clients.Front(); it != nil; {
+		if it.Value != nil {
+			evicted = append(evicted, it.Value)
+		}
+		next := it.Next()
+		clients.Remove(it)
+		it = next
+	}
+	mu.Unlock()
+	for _, client := range evicted {
+		client.Close()
+	}
+}
+
 func NewPoolClientV4(clientOption *ClientOptionV4, dialFn DialFunc) *PoolClient {
 	p := &PoolClient{
 		dialFn: dialFn,

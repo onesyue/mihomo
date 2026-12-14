@@ -59,6 +59,13 @@ func (p *Proxy) Adapter() C.ProxyAdapter {
 	return p.ProxyAdapter
 }
 
+// ResetTransport implements C.TransportResetter
+func (p *Proxy) ResetTransport() {
+	if resetter, ok := p.ProxyAdapter.(C.TransportResetter); ok {
+		resetter.ResetTransport()
+	}
+}
+
 // AliveForTestUrl implements C.Proxy
 func (p *Proxy) AliveForTestUrl(url string) bool {
 	if state, ok := p.extra.Load(url); ok {

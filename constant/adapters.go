@@ -151,6 +151,13 @@ type ProxyAdapter interface {
 	Close() error
 }
 
+// TransportResetter is implemented by outbound adapters or wrappers that hold
+// reusable multiplexed sessions (such as QUIC connections or mux pools) which
+// can be evicted on physical network transitions without closing the adapter.
+type TransportResetter interface {
+	ResetTransport()
+}
+
 type DelayHistory struct {
 	Time  time.Time `json:"time"`
 	Delay uint16    `json:"delay"`

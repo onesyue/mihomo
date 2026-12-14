@@ -35,6 +35,10 @@ const defaultHopInterval = 30
 // obfuscation (<=32 B) and IPv6/UDP headers (48 B): 1350 + 32 + 48 = 1430 <= 1440 < 1450.
 const hy2QuicInitialPacketSize uint16 = 1350
 
+var errHY2TransportReset = errors.New("network changed")
+
+var _ C.TransportResetter = (*Hysteria2)(nil)
+
 type Hysteria2 struct {
 	*Base
 
@@ -150,6 +154,20 @@ func (h *Hysteria2) ListenPacketContext(ctx context.Context, metadata *C.Metadat
 	return NewPacketConn(N.NewThreadSafePacketConn(pc), h), nil
 }
 
+// ResetTransport evicts the active reusable QUIC session (and cancels any
+// in-flight handshake bound to the old network path) without tearing down the
+// outbound adapter or its TLS session cache, so the next DialContext or
+// ListenPacketContext immediately establishes a fresh QUIC session and fresh
+// BBR congestion state.
+func (h *Hysteria2) ResetTransport() {
+	if qc := h.activeQuicConn.Swap(nil); qc != nil {
+		_ = qc.CloseWithError(0, "network changed")
+	}
+	if h.client != nil {
+		_ = h.client.CloseWithError(errHY2TransportReset)
+	}
+}
+
 // Close implements C.ProxyAdapter
 func (h *Hysteria2) Close() error {
 	if h.client != nil {
@@ -193,9 +211,12 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
 		case hysteria2.ObfsTypeSalamander:
 			salamanderPassword = option.ObfsPassword
 		case hysteria2.ObfsTypeGecko:
+			var err error
+			geckoMinPacketSize, geckoMaxPacketSize, err = normalizeGeckoPacketSizes(option.ObfsMinPacketSize, option.ObfsMaxPacketSize)
+			if err != nil {
+				return nil, err
+			}
 			geckoPassword = option.ObfsPassword
-			geckoMinPacketSize = option.ObfsMinPacketSize
-			geckoMaxPacketSize = option.ObfsMaxPacketSize
 		default:
 			return nil, fmt.Errorf("unknown obfs type: %s", option.Obfs)
 		}
@@ -255,6 +276,10 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
 	if salamanderPassword != "" {
 		salamanderPSK = []byte(salamanderPassword)
 	}
+	var geckoPSK []byte
+	if geckoPassword != "" {
+		geckoPSK = []byte(geckoPassword)
+	}
 	packetListener := newHY2PacketDialer(outbound.dialer)
 
 	clientOptions := hysteria2.ClientOptions{
@@ -263,7 +288,7 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
 		SendBPS:            utils.StringToBps(option.Up),
 		ReceiveBPS:         utils.StringToBps(option.Down),
 		SalamanderPassword: "", // wrapped in QuicDialer via wrapSalamanderPacketConn for SIMD + socket opt passthrough
-		GeckoPassword:      geckoPassword,
+		GeckoPassword:      "", // wrapped in QuicDialer via wrapGeckoPacketConn for SIMD + 0-alloc + socket opt passthrough
 		GeckoMinPacketSize: geckoMinPacketSize,
 		GeckoMaxPacketSize: geckoMaxPacketSize,
 		Password:           yueHysteria2Password(option.Password, option.YueConnTag),
@@ -284,7 +309,9 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
 					return nil, err
 				}
 				quic.ConfigurePacketConnBuffers(unwrapHY2RawPacketConn(pc))
-				if len(salamanderPSK) > 0 {
+				if len(geckoPSK) > 0 {
+					pc = wrapGeckoPacketConn(pc, geckoPSK, geckoMinPacketSize, geckoMaxPacketSize)
+				} else if len(salamanderPSK) > 0 {
 					pc = wrapSalamanderPacketConn(pc, salamanderPSK)
 				}
 				return pc, nil

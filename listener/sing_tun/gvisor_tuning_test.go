@@ -40,7 +40,7 @@ func TestGvisorBufferProfileEveryTier(t *testing.T) {
 		wantMax  int
 		wantTier string
 	}{
-		{"ios", 256 << 10, 1 << 20, "ios"},
+		{"ios", 256 << 10, 512 << 10, "ios"},
 		{"android", 512 << 10, 4 << 20, "android"},
 		{"linux", 512 << 10, 4 << 20, "desktop"},
 		{"darwin", 512 << 10, 4 << 20, "desktop"},
