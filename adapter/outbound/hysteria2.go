@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"runtime"
 	"strconv"
 	"sync/atomic"
 	"time"
@@ -34,6 +35,65 @@ const defaultHopInterval = 30
 // eth0 maxmtu 1450 and PPPoE 1492 links even after outer Salamander/Gecko
 // obfuscation (<=32 B) and IPv6/UDP headers (48 B): 1350 + 32 + 48 = 1430 <= 1440 < 1450.
 const hy2QuicInitialPacketSize uint16 = 1350
+
+const (
+	// defaultHY2HandshakeTimeoutSeconds bounds unconfigured Hysteria2 handshakes
+	// so sing-quic Client.offer() uses async cancellable c.pending instead of
+	// holding c.connAccess.Lock() across a stalled handshake and blocking
+	// ResetTransport() on network transitions.
+	defaultHY2HandshakeTimeoutSeconds = 8
+
+	// Hard ceilings for iOS NEPacketTunnelProvider (~50 MiB Jetsam limit),
+	// enforced in Go so external proxy-providers or raw configs cannot bypass
+	// client-side YAML preprocessing.
+	iosHY2MaxStreamReceiveWindow     uint64 = 8 << 20
+	iosHY2MaxConnectionReceiveWindow uint64 = 12 << 20
+)
+
+func normalizeHY2HandshakeTimeout(seconds int) time.Duration {
+	if seconds <= 0 {
+		seconds = defaultHY2HandshakeTimeoutSeconds
+	}
+	return time.Duration(seconds) * time.Second
+}
+
+func hy2ReceiveWindowsNeedIOSClamp(goos string, cfg *quic.Config) bool {
+	if goos != "ios" || cfg == nil {
+		return false
+	}
+	return cfg.InitialStreamReceiveWindow == 0 ||
+		cfg.InitialStreamReceiveWindow > iosHY2MaxStreamReceiveWindow ||
+		cfg.MaxStreamReceiveWindow == 0 ||
+		cfg.MaxStreamReceiveWindow > iosHY2MaxStreamReceiveWindow ||
+		cfg.InitialConnectionReceiveWindow == 0 ||
+		cfg.InitialConnectionReceiveWindow > iosHY2MaxConnectionReceiveWindow ||
+		cfg.MaxConnectionReceiveWindow == 0 ||
+		cfg.MaxConnectionReceiveWindow > iosHY2MaxConnectionReceiveWindow
+}
+
+func clampHY2ReceiveWindowsForGOOS(goos string, cfg *quic.Config) {
+	if goos != "ios" || cfg == nil {
+		return
+	}
+	if cfg.InitialStreamReceiveWindow == 0 || cfg.InitialStreamReceiveWindow > iosHY2MaxStreamReceiveWindow {
+		cfg.InitialStreamReceiveWindow = iosHY2MaxStreamReceiveWindow
+	}
+	if cfg.MaxStreamReceiveWindow == 0 || cfg.MaxStreamReceiveWindow > iosHY2MaxStreamReceiveWindow {
+		cfg.MaxStreamReceiveWindow = iosHY2MaxStreamReceiveWindow
+	}
+	if cfg.InitialStreamReceiveWindow > cfg.MaxStreamReceiveWindow {
+		cfg.InitialStreamReceiveWindow = cfg.MaxStreamReceiveWindow
+	}
+	if cfg.InitialConnectionReceiveWindow == 0 || cfg.InitialConnectionReceiveWindow > iosHY2MaxConnectionReceiveWindow {
+		cfg.InitialConnectionReceiveWindow = iosHY2MaxConnectionReceiveWindow
+	}
+	if cfg.MaxConnectionReceiveWindow == 0 || cfg.MaxConnectionReceiveWindow > iosHY2MaxConnectionReceiveWindow {
+		cfg.MaxConnectionReceiveWindow = iosHY2MaxConnectionReceiveWindow
+	}
+	if cfg.InitialConnectionReceiveWindow > cfg.MaxConnectionReceiveWindow {
+		cfg.InitialConnectionReceiveWindow = cfg.MaxConnectionReceiveWindow
+	}
+}
 
 var errHY2TransportReset = errors.New("network changed")
 
@@ -271,6 +331,7 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
 		InitialConnectionReceiveWindow: option.InitialConnectionReceiveWindow,
 		MaxConnectionReceiveWindow:     option.MaxConnectionReceiveWindow,
 	}
+	clampHY2ReceiveWindowsForGOOS(runtime.GOOS, quicConfig)
 
 	var salamanderPSK []byte
 	if salamanderPassword != "" {
@@ -320,10 +381,11 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
 			if dialCfg == nil {
 				dialCfg = quicConfig
 			}
-			if !dialCfg.DisablePathMTUDiscovery || dialCfg.InitialPacketSize != hy2QuicInitialPacketSize {
+			if !dialCfg.DisablePathMTUDiscovery || dialCfg.InitialPacketSize != hy2QuicInitialPacketSize || hy2ReceiveWindowsNeedIOSClamp(runtime.GOOS, dialCfg) {
 				cloned := dialCfg.Clone()
 				cloned.InitialPacketSize = hy2QuicInitialPacketSize
 				cloned.DisablePathMTUDiscovery = true
+				clampHY2ReceiveWindowsForGOOS(runtime.GOOS, cloned)
 				dialCfg = cloned
 			}
 			pc, qc, err := common.DialQuic(ctx, addr, outbound.DialOptions(), wrappedDialer, tlsCfg, dialCfg, common.DialQuicOption{Early: early})
@@ -335,7 +397,7 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
 		SetBBRCongestion: func(quicConn *quic.Conn) {
 			common.SetCongestionController(quicConn, "bbr", option.CWND, option.BBRProfile)
 		},
-		HandshakeTimeout: time.Duration(option.HandshakeTimeout) * time.Second,
+		HandshakeTimeout: normalizeHY2HandshakeTimeout(option.HandshakeTimeout),
 	}
 
 	var serverPorts []uint16
@@ -421,8 +483,10 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
 	}
 	// sing-quic's hysteria2.NewClient unconditionally resets
 	// quicConfig.DisablePathMTUDiscovery = false on windows/linux/android/darwin;
-	// restore true on the shared *quic.Config so PMTUD stays disabled on every OS.
+	// restore true on the shared *quic.Config so PMTUD stays disabled on every OS,
+	// and re-enforce the iOS receive-window ceilings after NewClient fills zeros.
 	quicConfig.DisablePathMTUDiscovery = true
+	clampHY2ReceiveWindowsForGOOS(runtime.GOOS, quicConfig)
 	outbound.quicConfig = quicConfig
 	outbound.client = client
 

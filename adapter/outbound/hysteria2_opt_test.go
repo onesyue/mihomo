@@ -13,6 +13,7 @@ import (
 	"math/big"
 	"net"
 	"net/netip"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -569,11 +570,232 @@ func (b *benchLoopbackPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	return copy(p, b.wire[:b.wireLen]), b.addr, nil
 }
 
-func (b *benchLoopbackPacketConn) Close() error                       { return nil }
-func (b *benchLoopbackPacketConn) LocalAddr() net.Addr                { return b.addr }
-func (b *benchLoopbackPacketConn) SetDeadline(time.Time) error        { return nil }
-func (b *benchLoopbackPacketConn) SetReadDeadline(time.Time) error    { return nil }
-func (b *benchLoopbackPacketConn) SetWriteDeadline(time.Time) error   { return nil }
+func (b *benchLoopbackPacketConn) Close() error                     { return nil }
+func (b *benchLoopbackPacketConn) LocalAddr() net.Addr              { return b.addr }
+func (b *benchLoopbackPacketConn) SetDeadline(time.Time) error      { return nil }
+func (b *benchLoopbackPacketConn) SetReadDeadline(time.Time) error  { return nil }
+func (b *benchLoopbackPacketConn) SetWriteDeadline(time.Time) error { return nil }
+
+func TestHY2IOSReceiveWindowHardCap(t *testing.T) {
+	// 1) Default zero values after sing-quic NewClient fills defaults (or raw 0).
+	iosZero := &quic.Config{}
+	clampHY2ReceiveWindowsForGOOS("ios", iosZero)
+	require.Equal(t, iosHY2MaxStreamReceiveWindow, iosZero.InitialStreamReceiveWindow)
+	require.Equal(t, iosHY2MaxStreamReceiveWindow, iosZero.MaxStreamReceiveWindow)
+	require.Equal(t, iosHY2MaxConnectionReceiveWindow, iosZero.InitialConnectionReceiveWindow)
+	require.Equal(t, iosHY2MaxConnectionReceiveWindow, iosZero.MaxConnectionReceiveWindow)
+
+	// 2) Oversized external proxy-provider values (e.g., 32/64 MiB stream, 64/128 MiB conn)
+	//    must be hard-capped to 8 MiB / 12 MiB on iOS so Jetsam (50 MiB) cannot trigger.
+	iosOversized := &quic.Config{
+		InitialStreamReceiveWindow:     32 << 20,
+		MaxStreamReceiveWindow:         64 << 20,
+		InitialConnectionReceiveWindow: 64 << 20,
+		MaxConnectionReceiveWindow:     128 << 20,
+	}
+	require.True(t, hy2ReceiveWindowsNeedIOSClamp("ios", iosOversized))
+	clampHY2ReceiveWindowsForGOOS("ios", iosOversized)
+	require.False(t, hy2ReceiveWindowsNeedIOSClamp("ios", iosOversized))
+	require.Equal(t, uint64(8<<20), iosOversized.InitialStreamReceiveWindow)
+	require.Equal(t, uint64(8<<20), iosOversized.MaxStreamReceiveWindow)
+	require.Equal(t, uint64(12<<20), iosOversized.InitialConnectionReceiveWindow)
+	require.Equal(t, uint64(12<<20), iosOversized.MaxConnectionReceiveWindow)
+
+	// 3) Smaller explicit iOS values (e.g. 4/6 MiB stream, 6/10 MiB conn) stay intact.
+	iosSmaller := &quic.Config{
+		InitialStreamReceiveWindow:     4 << 20,
+		MaxStreamReceiveWindow:         6 << 20,
+		InitialConnectionReceiveWindow: 6 << 20,
+		MaxConnectionReceiveWindow:     10 << 20,
+	}
+	require.False(t, hy2ReceiveWindowsNeedIOSClamp("ios", iosSmaller))
+	clampHY2ReceiveWindowsForGOOS("ios", iosSmaller)
+	require.Equal(t, uint64(4<<20), iosSmaller.InitialStreamReceiveWindow)
+	require.Equal(t, uint64(6<<20), iosSmaller.MaxStreamReceiveWindow)
+	require.Equal(t, uint64(6<<20), iosSmaller.InitialConnectionReceiveWindow)
+	require.Equal(t, uint64(10<<20), iosSmaller.MaxConnectionReceiveWindow)
+
+	// 4) Desktop / Android targets keep mainstream 16/32 MiB+ windows untouched.
+	for _, goos := range []string{"darwin", "linux", "windows", "android"} {
+		cfg := &quic.Config{
+			InitialStreamReceiveWindow:     16 << 20,
+			MaxStreamReceiveWindow:         16 << 20,
+			InitialConnectionReceiveWindow: 32 << 20,
+			MaxConnectionReceiveWindow:     32 << 20,
+		}
+		require.False(t, hy2ReceiveWindowsNeedIOSClamp(goos, cfg))
+		clampHY2ReceiveWindowsForGOOS(goos, cfg)
+		require.Equal(t, uint64(16<<20), cfg.MaxStreamReceiveWindow)
+		require.Equal(t, uint64(32<<20), cfg.MaxConnectionReceiveWindow)
+	}
+}
+
+func TestHY2DefaultHandshakeTimeoutUnblocksResetTransportDuringStalledOffer(t *testing.T) {
+	require.Equal(t, 8*time.Second, normalizeHY2HandshakeTimeout(0))
+	require.Equal(t, 8*time.Second, normalizeHY2HandshakeTimeout(-5))
+	require.Equal(t, 12*time.Second, normalizeHY2HandshakeTimeout(12))
+
+	// Silent UDP blackhole server: never replies to QUIC Initial packets.
+	silentUDP, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	require.NoError(t, err)
+	defer silentUDP.Close()
+	ap := silentUDP.LocalAddr().(*net.UDPAddr).AddrPort()
+
+	out, err := NewHysteria2(Hysteria2Option{
+		Name:             "hy2-stalled-handshake-reset",
+		Server:           ap.Addr().String(),
+		Port:             int(ap.Port()),
+		Password:         "secret",
+		SkipCertVerify:   true,
+		SNI:              "localhost",
+		HandshakeTimeout: 0, // Omitted in YAML -> must activate async 8s pending offer!
+	})
+	require.NoError(t, err)
+	defer out.Close()
+
+	dialDone := make(chan error, 1)
+	dialCtx, dialCancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer dialCancel()
+	go func() {
+		_, derr := out.DialContext(dialCtx, &C.Metadata{
+			NetWork: C.TCP,
+			DstIP:   netip.MustParseAddr("127.0.0.1"),
+			DstPort: 80,
+		})
+		dialDone <- derr
+	}()
+
+	// Give DialContext a brief moment to enter sing-quic Client.offer().
+	time.Sleep(80 * time.Millisecond)
+
+	// ResetTransport() must NOT block waiting for the 6s/8s stalled handshake:
+	// async c.pending lets c.CloseWithError acquire c.connAccess.Lock() immediately.
+	resetStart := time.Now()
+	out.ResetTransport()
+	resetElapsed := time.Since(resetStart)
+	require.Less(t, resetElapsed, 500*time.Millisecond, "ResetTransport must not block behind a stalled handshake mutex")
+
+	select {
+	case derr := <-dialDone:
+		require.Error(t, derr)
+	case <-time.After(time.Second):
+		t.Fatal("in-flight DialContext was not promptly aborted by ResetTransport")
+	}
+}
+
+func TestHY2HandshakeStreamConnZeroGoroutineAfterFuncCleanup(t *testing.T) {
+	echoLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer echoLn.Close()
+	go func() {
+		for {
+			c, err := echoLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.Copy(conn, conn)
+			}(c)
+		}
+	}()
+	echoAddr := netip.MustParseAddrPort(echoLn.Addr().String())
+
+	cert := generateSelfSignedTLS(t)
+	srvUDP, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	require.NoError(t, err)
+	defer srvUDP.Close()
+
+	svc, err := hysteria2.NewService[string](hysteria2.ServiceOptions{
+		Context:   context.Background(),
+		Logger:    log.SingLogger,
+		TLSConfig: &tls.Config{Certificates: []tls.Certificate{cert}},
+		QUICConfig: &quic.Config{
+			InitialPacketSize:       1350,
+			DisablePathMTUDiscovery: true,
+			MaxIdleTimeout:          30 * time.Second,
+		},
+		UDPTimeout: 30 * time.Second,
+		Handler:    localEchoHY2Handler{},
+		UdpMTU:     defaultHY2UDPMTU,
+	})
+	require.NoError(t, err)
+	svc.UpdateUsers([]string{"u1"}, []string{"pass-secret"})
+	require.NoError(t, svc.Start(srvUDP))
+	defer svc.Close()
+
+	srvAP := srvUDP.LocalAddr().(*net.UDPAddr).AddrPort()
+	out, err := NewHysteria2(Hysteria2Option{
+		Name:           "hy2-afterfunc-burst",
+		Server:         srvAP.Addr().String(),
+		Port:           int(srvAP.Port()),
+		Password:       "pass-secret",
+		SkipCertVerify: true,
+		SNI:            "localhost",
+	})
+	require.NoError(t, err)
+	defer out.Close()
+
+	meta := &C.Metadata{NetWork: C.TCP, DstIP: echoAddr.Addr(), DstPort: echoAddr.Port()}
+	// Warm up the shared QUIC session first.
+	warmCtx, warmCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer warmCancel()
+	warmConn, err := out.DialContext(warmCtx, meta)
+	require.NoError(t, err)
+	_, err = warmConn.Write([]byte("w"))
+	require.NoError(t, err)
+	var one [1]byte
+	_, err = warmConn.Read(one[:])
+	require.NoError(t, err)
+	_ = warmConn.Close()
+
+	qc := out.activeQuicConn.Load()
+	require.NotNil(t, qc)
+
+	// Hold 32 streams actively blocked INSIDE their first hy2HandshakeStreamConn.Read:
+	// with time.AfterFunc, zero dead-path watcher goroutines are spawned per stream
+	// (only the 32 caller goroutines exist, not 64), and all exit once first Read returns.
+	baselineGoroutines := runtime.NumGoroutine()
+	const burst = 32
+	writers := make([]net.Conn, 0, burst)
+	readers := make([]net.Conn, 0, burst)
+	entered := make(chan struct{}, burst)
+	done := make(chan error, burst)
+	for range burst {
+		r, w := net.Pipe()
+		writers = append(writers, w)
+		wrapped := newHY2HandshakeStreamConn(r, out, qc, 15*time.Second)
+		readers = append(readers, wrapped)
+		go func(c net.Conn) {
+			entered <- struct{}{}
+			var buf [4]byte
+			_, rerr := io.ReadFull(c, buf[:])
+			done <- rerr
+		}(wrapped)
+	}
+	defer func() {
+		for _, w := range writers {
+			_ = w.Close()
+		}
+		for _, r := range readers {
+			_ = r.Close()
+		}
+	}()
+	for range burst {
+		<-entered
+	}
+	time.Sleep(15 * time.Millisecond)
+	inFlight := runtime.NumGoroutine() - baselineGoroutines
+	require.LessOrEqual(t, inFlight, burst+4, "first Read must use time.AfterFunc with zero extra watcher goroutines per stream (got +%d for %d streams)", inFlight, burst)
+
+	for _, w := range writers {
+		_, werr := w.Write([]byte("ping"))
+		require.NoError(t, werr)
+	}
+	for range burst {
+		require.NoError(t, <-done)
+	}
+}
 
 func BenchmarkSalamanderPacketConn1452(b *testing.B) {
 	raw := &benchLoopbackPacketConn{addr: &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 443}}

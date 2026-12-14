@@ -221,6 +221,7 @@ func router(isDebug bool, secret string, dohServer string, cors Cors) *chi.Mux {
 		r.Mount("/storage", storageRouter())
 		// YueLink reachability measurement (component/reachprobe)
 		r.Mount("/yue/reach", reachRouter())
+		RegisterYueLinkRoutes(r)
 		if !embedMode { // disallow restart in embed mode
 			r.Mount("/restart", restartRouter())
 		}

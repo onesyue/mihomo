@@ -617,29 +617,26 @@ func (s *hy2HandshakeStreamConn) Read(p []byte) (int, error) {
 		return s.Conn.Read(p)
 	}
 
-	stopCh := make(chan struct{})
-	var stopOnce sync.Once
-	stopWatch := func() { stopOnce.Do(func() { close(stopCh) }) }
-	defer stopWatch()
-
-	go func() {
+	if s.qc.Context().Err() == nil {
 		wait := s.threshold
 		if unanswered := s.qc.UnansweredAckElicitingDuration(); unanswered > 0 {
 			if unanswered >= s.threshold {
 				s.owner.evictQUICConn(s.qc)
-				return
+			} else {
+				wait = s.threshold - unanswered
 			}
-			wait = s.threshold - unanswered
 		}
-		timer := time.NewTimer(wait)
-		defer timer.Stop()
-		for {
-			select {
-			case <-stopCh:
-				return
-			case <-s.qc.Context().Done():
-				return
-			case <-timer.C:
+		if s.qc.Context().Err() == nil {
+			var timerMu sync.Mutex
+			var stopped bool
+			var timer *time.Timer
+			var onTimeout func()
+			onTimeout = func() {
+				timerMu.Lock()
+				defer timerMu.Unlock()
+				if stopped || s.firstReadDone.Load() || s.qc.Context().Err() != nil {
+					return
+				}
 				unanswered := s.qc.UnansweredAckElicitingDuration()
 				if unanswered >= s.threshold {
 					s.owner.evictQUICConn(s.qc)
@@ -649,10 +646,23 @@ func (s *hy2HandshakeStreamConn) Read(p []byte) (int, error) {
 				if next < 10*time.Millisecond {
 					next = 10 * time.Millisecond
 				}
-				timer.Reset(next)
+				if timer != nil {
+					timer.Reset(next)
+				}
 			}
+			timerMu.Lock()
+			timer = time.AfterFunc(wait, onTimeout)
+			timerMu.Unlock()
+			defer func() {
+				timerMu.Lock()
+				stopped = true
+				if timer != nil {
+					timer.Stop()
+				}
+				timerMu.Unlock()
+			}()
 		}
-	}()
+	}
 
 	n, err := s.Conn.Read(p)
 	s.firstReadDone.Store(true)
