@@ -179,6 +179,10 @@ func (f *Fallback) Proxies() []C.Proxy {
 	return f.GetProxies(false)
 }
 
+func (f *Fallback) TestURL() string        { return f.testUrl }
+func (f *Fallback) ExpectedStatus() string { return f.expectedStatus }
+func (f *Fallback) Fixed() string          { return f.automaticSelection.selectedName() }
+
 func (f *Fallback) URLTest(ctx context.Context, url string, expectedStatus utils.IntRanges[uint16]) (map[string]uint16, error) {
 	targetURL := url
 	if f.testUrl != "" {

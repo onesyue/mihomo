@@ -197,6 +197,10 @@ func (u *URLTest) Proxies() []C.Proxy {
 	return u.GetProxies(false)
 }
 
+func (u *URLTest) TestURL() string        { return u.testUrl }
+func (u *URLTest) ExpectedStatus() string { return u.expectedStatus }
+func (u *URLTest) Fixed() string          { return u.automaticSelection.selectedName() }
+
 func (u *URLTest) URLTest(ctx context.Context, url string, expectedStatus utils.IntRanges[uint16]) (map[string]uint16, error) {
 	targetURL := url
 	if u.testUrl != "" {

@@ -245,7 +245,7 @@ func (e *Engine) Probe(parent context.Context, request Request) Result {
 		if family == "" || failures[family] >= maxFamilyFailures {
 			continue
 		}
-		if episodeExpired(ctx, cancel) || !wait(ctx, cancel, e.pause()) {
+		if episodeExpired(ctx, cancel) || (result.Attempted > 0 && !wait(ctx, cancel, e.pause())) {
 			result.Status = interrupted(parent)
 			return result
 		}

@@ -112,8 +112,23 @@ func (h *Hysteria2) evictQUICConn(qc *quic.Conn) {
 	if qc == nil {
 		return
 	}
-	h.activeQuicConn.CompareAndSwap(qc, nil)
+	if h.activeQuicConn.CompareAndSwap(qc, nil) && h.option != nil {
+		resolver.EvictProxyHost(h.option.Server)
+	}
 	_ = qc.CloseWithError(0, "dead path")
+}
+
+func (h *Hysteria2) maybeEvictServerDNSOnDialFailure(ctxAliveBeforeDial bool, ctx context.Context, err error) {
+	if err == nil || !ctxAliveBeforeDial || h == nil || h.option == nil {
+		return
+	}
+	if errors.Is(ctx.Err(), context.Canceled) || errors.Is(err, errHY2TransportReset) {
+		return
+	}
+	if qc := h.activeQuicConn.Load(); qc != nil && qc.Context().Err() == nil {
+		return
+	}
+	resolver.EvictProxyHost(h.option.Server)
 }
 
 func (h *Hysteria2) evictStaleQUICConn() {
@@ -190,9 +205,11 @@ type Hysteria2RealmOption struct {
 
 func (h *Hysteria2) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.Conn, err error) {
 	h.evictStaleQUICConn()
+	ctxAliveBeforeDial := ctx.Err() == nil
 	c, err := h.client.DialConn(ctx, M.ParseSocksaddrHostPort(metadata.String(), metadata.DstPort))
 	if err != nil {
 		h.evictStaleQUICConn()
+		h.maybeEvictServerDNSOnDialFailure(ctxAliveBeforeDial, ctx, err)
 		return nil, err
 	}
 	return NewConn(newHY2HandshakeStreamConn(c, h, h.activeQuicConn.Load(), hy2DeadPathTimeout), h), nil
@@ -203,9 +220,11 @@ func (h *Hysteria2) ListenPacketContext(ctx context.Context, metadata *C.Metadat
 		return nil, err
 	}
 	h.evictStaleQUICConn()
+	ctxAliveBeforeDial := ctx.Err() == nil
 	pc, err := h.client.ListenPacket(ctx)
 	if err != nil {
 		h.evictStaleQUICConn()
+		h.maybeEvictServerDNSOnDialFailure(ctxAliveBeforeDial, ctx, err)
 		return nil, err
 	}
 	if pc == nil {

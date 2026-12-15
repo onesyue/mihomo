@@ -244,6 +244,56 @@ func ResetConnection() {
 	go SystemResolver.ResetConnection() // SystemResolver unneeded check nil
 }
 
+// ProxyHostCacheEvictor evicts cached TypeA/TypeAAAA answers for a single
+// non-IP proxy server hostname, subject to per-host cooldown debouncing.
+type ProxyHostCacheEvictor interface {
+	EvictProxyHost(host string) bool
+}
+
+// EvictProxyHostWithResolver evicts cached TypeA/TypeAAAA records for a non-IP
+// proxy server hostname on r (falling back to ProxyServerHostResolver,
+// DefaultResolver, and SystemResolver when r is nil).
+func EvictProxyHostWithResolver(host string, r Resolver) bool {
+	if host == "" {
+		return false
+	}
+	if _, err := netip.ParseAddr(host); err == nil {
+		return false
+	}
+	target := r
+	if target == nil {
+		target = ProxyServerHostResolver
+	}
+	if target == nil {
+		target = DefaultResolver
+	}
+	if target == nil {
+		target = SystemResolver
+	}
+	evicted := false
+	if evictor, ok := target.(ProxyHostCacheEvictor); ok {
+		evicted = evictor.EvictProxyHost(host)
+	}
+	if target != nil && !target.Invalid() && target != SystemResolver {
+		if sysEvictor, ok := SystemResolver.(ProxyHostCacheEvictor); ok {
+			evicted = sysEvictor.EvictProxyHost(host) || evicted
+		}
+	}
+	return evicted
+}
+
+// EvictProxyHost evicts cached TypeA/TypeAAAA entries in ProxyServerHostResolver
+// (or DefaultResolver/SystemResolver fallback if ProxyServerHostResolver is nil)
+// for non-IP literal hostnames.
+func EvictProxyHost(host string) bool {
+	return EvictProxyHostWithResolver(host, nil)
+}
+
+// ClearProxyHostCache is an alias for EvictProxyHost.
+func ClearProxyHostCache(host string) bool {
+	return EvictProxyHost(host)
+}
+
 func SortationAddr(ips []netip.Addr) (ipv4s, ipv6s []netip.Addr) {
 	for _, v := range ips {
 		if v.Unmap().Is4() {

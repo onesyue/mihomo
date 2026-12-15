@@ -112,11 +112,11 @@ func (a *ARC[K, V]) Get(key K) (value V, ok bool) {
 
 func (a *ARC[K, V]) get(key K) (e *entry[K, V], ok bool) {
 	ent, ok := a.cache[key]
-	if !ok {
-		return ent, false
+	if !ok || ent.ghost {
+		return nil, false
 	}
 	a.req(ent)
-	return ent, !ent.ghost
+	return ent, true
 }
 
 // GetWithExpire returns any representation of a cached response,
@@ -142,6 +142,29 @@ func (a *ARC[K, V]) Len() int {
 	defer a.mutex.Unlock()
 
 	return a.len
+}
+
+// Delete removes the value associated with a key.
+func (a *ARC[K, V]) Delete(key K) {
+	a.mutex.Lock()
+	defer a.mutex.Unlock()
+
+	a.delete(key)
+}
+
+func (a *ARC[K, V]) delete(key K) {
+	ent, ok := a.cache[key]
+	if !ok {
+		return
+	}
+	if !ent.ghost {
+		a.len--
+	}
+	ent.detach()
+	ent.ll = nil
+	ent.el = nil
+	ent.value = lo.Empty[V]()
+	delete(a.cache, key)
 }
 
 func (a *ARC[K, V]) req(ent *entry[K, V]) {
@@ -179,7 +202,7 @@ func (a *ARC[K, V]) req(ent *entry[K, V]) {
 
 		a.replace(ent)
 		ent.setMRU(a.t2)
-	case ent.ll == nil && a.t1.Len()+a.b1.Len() == a.c:
+	case ent.ll == nil && a.c > 0 && a.t1.Len()+a.b1.Len() == a.c:
 		// Case IV A
 		if a.t1.Len() < a.c {
 			a.delLRU(a.b1)
@@ -188,10 +211,10 @@ func (a *ARC[K, V]) req(ent *entry[K, V]) {
 			a.delLRU(a.t1)
 		}
 		ent.setMRU(a.t1)
-	case ent.ll == nil && a.t1.Len()+a.b1.Len() < a.c:
+	case ent.ll == nil && a.c > 0 && a.t1.Len()+a.b1.Len() < a.c:
 		// Case IV B
 		if a.t1.Len()+a.t2.Len()+a.b1.Len()+a.b2.Len() >= a.c {
-			if a.t1.Len()+a.t2.Len()+a.b1.Len()+a.b2.Len() == 2*a.c {
+			if a.t1.Len()+a.t2.Len()+a.b1.Len()+a.b2.Len() >= 2*a.c {
 				a.delLRU(a.b2)
 			}
 			a.replace(ent)
@@ -205,19 +228,27 @@ func (a *ARC[K, V]) req(ent *entry[K, V]) {
 
 func (a *ARC[K, V]) delLRU(list *list.List[*entry[K, V]]) {
 	lru := list.Back()
+	if lru == nil {
+		return
+	}
 	list.Remove(lru)
-	a.len--
+	if !lru.Value.ghost {
+		a.len--
+	}
 	delete(a.cache, lru.Value.key)
 }
 
 func (a *ARC[K, V]) replace(ent *entry[K, V]) {
-	if a.t1.Len() > 0 && ((a.t1.Len() > a.p) || (ent.ll == a.b2 && a.t1.Len() == a.p)) {
+	if a.c <= 0 || a.t1.Len()+a.t2.Len() < a.c {
+		return
+	}
+	if a.t1.Len() > 0 && (a.t2.Len() == 0 || (a.t1.Len() > a.p) || (ent.ll == a.b2 && a.t1.Len() == a.p)) {
 		lru := a.t1.Back().Value
 		lru.value = lo.Empty[V]()
 		lru.ghost = true
 		a.len--
 		lru.setMRU(a.b1)
-	} else {
+	} else if a.t2.Len() > 0 {
 		lru := a.t2.Back().Value
 		lru.value = lo.Empty[V]()
 		lru.ghost = true

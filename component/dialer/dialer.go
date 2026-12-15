@@ -52,30 +52,55 @@ func DialContext(ctx context.Context, network, address string, options ...Option
 		network = fmt.Sprintf("%s%d", network, opt.network)
 	}
 
-	ips, port, err := parseAddr(ctx, network, address, opt.resolver)
+	host, ips, port, err := parseAddr(ctx, network, address, opt.resolver)
 	if err != nil {
 		return nil, err
 	}
 
+	ctxAliveBeforeConnect := ctx.Err() == nil
 	tcpConcurrent := GetTcpConcurrent()
 
+	var conn net.Conn
 	switch network {
 	case "tcp4", "tcp6", "udp4", "udp6":
 		if tcpConcurrent {
-			return parallelDialContext(ctx, network, ips, port, opt)
+			conn, err = parallelDialContext(ctx, network, ips, port, opt)
+		} else {
+			conn, err = serialDialContext(ctx, network, ips, port, opt)
 		}
-		return serialDialContext(ctx, network, ips, port, opt)
 	case "tcp", "udp":
 		if tcpConcurrent {
 			if opt.prefer != 4 && opt.prefer != 6 {
-				return parallelDialContext(ctx, network, ips, port, opt)
+				conn, err = parallelDialContext(ctx, network, ips, port, opt)
+			} else {
+				conn, err = dualStackDialContext(ctx, parallelDialContext, network, ips, port, opt)
 			}
-			return dualStackDialContext(ctx, parallelDialContext, network, ips, port, opt)
+		} else {
+			conn, err = dualStackDialContext(ctx, serialDialContext, network, ips, port, opt)
 		}
-		return dualStackDialContext(ctx, serialDialContext, network, ips, port, opt)
 	default:
 		return nil, ErrorInvalidedNetworkStack
 	}
+	if err != nil && shouldEvictProxyHostOnDialFailure(ctxAliveBeforeConnect, ctx, host, opt) {
+		resolver.EvictProxyHostWithResolver(host, opt.resolver)
+	}
+	return conn, err
+}
+
+func shouldEvictProxyHostOnDialFailure(ctxAliveBeforeConnect bool, ctx context.Context, host string, opt option) bool {
+	if !ctxAliveBeforeConnect || host == "" {
+		return false
+	}
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return false
+	}
+	if opt.hasResolver {
+		if opt.resolver == nil || opt.resolver != resolver.ProxyServerHostResolver || opt.resolver == resolver.DirectHostResolver {
+			return false
+		}
+	}
+	_, err := netip.ParseAddr(host)
+	return err != nil
 }
 
 func ListenPacket(ctx context.Context, network, address string, rAddrPort netip.AddrPort, options ...Option) (net.PacketConn, error) {
@@ -394,10 +419,10 @@ type dialResult struct {
 	isPrimary bool
 }
 
-func parseAddr(ctx context.Context, network, address string, preferResolver resolver.Resolver) ([]netip.Addr, string, error) {
+func parseAddr(ctx context.Context, network, address string, preferResolver resolver.Resolver) (string, []netip.Addr, string, error) {
 	host, port, err := net.SplitHostPort(address)
 	if err != nil {
-		return nil, "-1", err
+		return "", nil, "-1", err
 	}
 
 	if preferResolver == nil {
@@ -414,14 +439,14 @@ func parseAddr(ctx context.Context, network, address string, preferResolver reso
 		ips, err = resolver.LookupIPWithResolver(ctx, host, preferResolver)
 	}
 	if err != nil {
-		return nil, "-1", fmt.Errorf("dns resolve failed: %w", err)
+		return "", nil, "-1", fmt.Errorf("dns resolve failed: %w", err)
 	}
 	for i, ip := range ips {
 		if ip.Is4In6() {
 			ips[i] = ip.Unmap()
 		}
 	}
-	return ips, port, nil
+	return host, ips, port, nil
 }
 
 func listenAddressIsLoopback(address string) bool {

@@ -5,7 +5,9 @@ import (
 	"errors"
 	"net/netip"
 	"strconv"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/metacubex/mihomo/common/arc"
@@ -30,8 +32,11 @@ type dnsClient interface {
 type dnsCache interface {
 	GetWithExpire(key string) (*D.Msg, time.Time, bool)
 	SetWithExpire(key string, value *D.Msg, expire time.Time)
+	Delete(key string)
 	Clear()
 }
+
+const proxyHostEvictCooldown = 3 * time.Second
 
 type result struct {
 	Msg   *D.Msg
@@ -41,6 +46,7 @@ type result struct {
 type Resolver struct {
 	ipv6                  bool
 	ipv6Timeout           time.Duration
+	serveStale            bool
 	main                  []dnsClient
 	fallback              []dnsClient
 	fallbackDomainFilters []C.DomainMatcher
@@ -50,8 +56,17 @@ type Resolver struct {
 	cache                 dnsCache
 	cacheMu               sync.Mutex
 	cacheGeneration       uint64
+	evictCooldown         sync.Map
+	nowFn                 func() time.Time
 	policy                []dnsPolicy
 	defaultResolver       *Resolver
+}
+
+func (r *Resolver) now() time.Time {
+	if r != nil && r.nowFn != nil {
+		return r.nowFn()
+	}
+	return time.Now()
 }
 
 func (r *Resolver) LookupIPPrimaryIPv4(ctx context.Context, host string) (ips []netip.Addr, err error) {
@@ -175,13 +190,29 @@ func (r *Resolver) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.Msg, e
 	r.cacheMu.Unlock()
 	if hit {
 		log.Debugln("[DNS] cache hit %s --> %s, expire at %s", domain, msgToLogString(msg), expireTime.Format("2006-01-02 15:04:05"))
-		now := time.Now()
+		now := r.now()
 		if expireTime.Before(now) {
+			if !r.serveStale {
+				freshMsg, freshErr := r.exchangeWithoutCache(ctx, m)
+				if freshErr == nil {
+					return freshMsg, nil
+				}
+				if ctx.Err() != nil {
+					return nil, freshErr
+				}
+				log.Debugln("[DNS] synchronous refresh failed for %s (%v), falling back to stale answer", domain, freshErr)
+				setMsgTTL(msg, uint32(1))
+				return msg, nil
+			}
 			setMsgTTL(msg, uint32(1)) // Continue fetch
 			continueFetch = true
 		} else {
 			// updating TTL by subtracting common delta time from each DNS record
-			updateMsgTTL(msg, uint32(time.Until(expireTime).Seconds()))
+			remaining := expireTime.Sub(now)
+			if remaining < 0 {
+				remaining = 0
+			}
+			updateMsgTTL(msg, uint32(remaining.Seconds()))
 		}
 		return
 	}
@@ -212,9 +243,10 @@ func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.M
 			}
 
 			if cache {
+				now := r.now()
 				r.cacheMu.Lock()
 				if r.cacheGeneration == generation {
-					putMsgToCache(r.cache, q, result)
+					putMsgToCacheAt(r.cache, q, result, now)
 				}
 				r.cacheMu.Unlock()
 			}
@@ -412,7 +444,69 @@ func (r *Resolver) ClearCache() {
 		if r.cache != nil {
 			r.cache.Clear()
 		}
+		r.evictCooldown.Clear()
 	}
+}
+
+// EvictProxyHost evicts cached TypeA and TypeAAAA answers for a non-IP hostname
+// with a per-host 3-second cooldown so concurrent failing streams never flood
+// upstream DoH resolvers.
+func (r *Resolver) EvictProxyHost(host string) bool {
+	if r == nil {
+		return false
+	}
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return false
+	}
+	if _, err := netip.ParseAddr(host); err == nil {
+		return false
+	}
+	trimmed := strings.TrimRight(host, ".")
+	if trimmed == "" {
+		return false
+	}
+	if _, err := netip.ParseAddr(trimmed); err == nil {
+		return false
+	}
+	normKey := strings.ToLower(trimmed)
+	nowNano := r.now().UnixNano()
+	val, _ := r.evictCooldown.LoadOrStore(normKey, new(atomic.Int64))
+	stamp := val.(*atomic.Int64)
+	for {
+		prev := stamp.Load()
+		if prev != 0 && nowNano-prev < int64(proxyHostEvictCooldown) {
+			return false
+		}
+		if stamp.CompareAndSwap(prev, nowNano) {
+			break
+		}
+	}
+
+	fqdn := D.Fqdn(trimmed)
+	lowerFqdn := D.Fqdn(normKey)
+	qA := D.Question{Name: fqdn, Qtype: D.TypeA, Qclass: D.ClassINET}
+	qAAAA := D.Question{Name: fqdn, Qtype: D.TypeAAAA, Qclass: D.ClassINET}
+	keyA := qA.String()
+	keyAAAA := qAAAA.String()
+	var lowerKeyA, lowerKeyAAAA string
+	if lowerFqdn != fqdn {
+		lqA := D.Question{Name: lowerFqdn, Qtype: D.TypeA, Qclass: D.ClassINET}
+		lqAAAA := D.Question{Name: lowerFqdn, Qtype: D.TypeAAAA, Qclass: D.ClassINET}
+		lowerKeyA = lqA.String()
+		lowerKeyAAAA = lqAAAA.String()
+	}
+	r.cacheMu.Lock()
+	if r.cache != nil {
+		r.cache.Delete(keyA)
+		r.cache.Delete(keyAAAA)
+		if lowerFqdn != fqdn {
+			r.cache.Delete(lowerKeyA)
+			r.cache.Delete(lowerKeyAAAA)
+		}
+	}
+	r.cacheMu.Unlock()
+	return true
 }
 
 func (r *Resolver) ResetConnection() {
@@ -537,16 +631,25 @@ func (rs Resolvers) ResetConnection() {
 	rs.DirectResolver.ResetConnection()
 }
 
+func (rs Resolvers) EvictProxyHost(host string) bool {
+	if rs.ProxyResolver != nil && rs.ProxyResolver.Invalid() {
+		return rs.ProxyResolver.EvictProxyHost(host)
+	}
+	return rs.Resolver.EvictProxyHost(host)
+}
+
 func NewResolverFromClient(client dnsClient) *Resolver {
 	return &Resolver{
-		ipv6:  true,
-		main:  []dnsClient{client},
-		cache: Config{}.newCache(),
+		ipv6:       true,
+		serveStale: true,
+		main:       []dnsClient{client},
+		cache:      Config{}.newCache(),
 	}
 }
 
 func NewResolver(config Config) (rs Resolvers) {
 	defaultResolver := &Resolver{
+		serveStale:  true,
 		main:        transform(config.Default, nil),
 		cache:       config.newCache(),
 		ipv6Timeout: time.Duration(config.IPv6Timeout) * time.Millisecond,
@@ -618,6 +721,7 @@ func NewResolver(config Config) (rs Resolvers) {
 
 	r := &Resolver{
 		ipv6:        config.IPv6,
+		serveStale:  true,
 		main:        cacheTransform(config.Main),
 		cache:       config.newCache(),
 		ipv6Timeout: time.Duration(config.IPv6Timeout) * time.Millisecond,
@@ -629,6 +733,7 @@ func NewResolver(config Config) (rs Resolvers) {
 	if len(config.ProxyServer) != 0 {
 		rs.ProxyResolver = &Resolver{
 			ipv6:        config.IPv6,
+			serveStale:  false,
 			main:        cacheTransform(config.ProxyServer),
 			cache:       config.newCache(),
 			ipv6Timeout: time.Duration(config.IPv6Timeout) * time.Millisecond,
@@ -639,6 +744,7 @@ func NewResolver(config Config) (rs Resolvers) {
 	if len(config.DirectServer) != 0 {
 		rs.DirectResolver = &Resolver{
 			ipv6:        config.IPv6,
+			serveStale:  true,
 			main:        cacheTransform(config.DirectServer),
 			cache:       config.newCache(),
 			ipv6Timeout: time.Duration(config.IPv6Timeout) * time.Millisecond,

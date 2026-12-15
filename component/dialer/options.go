@@ -39,6 +39,7 @@ type option struct {
 	prefer        int
 	tfo           bool
 	mpTcp         bool
+	hasResolver   bool
 	resolver      resolver.Resolver
 	netDialer     NetDialer
 }
@@ -72,6 +73,7 @@ func WithRoutingMark(mark int) Option {
 func WithResolver(r resolver.Resolver) Option {
 	return func(opt *option) {
 		opt.resolver = r
+		opt.hasResolver = true
 	}
 }
 

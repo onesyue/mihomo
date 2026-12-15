@@ -2,12 +2,14 @@ package common
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/netip"
 	"time"
 
 	"github.com/metacubex/mihomo/component/dialer"
 	"github.com/metacubex/mihomo/component/reachhook"
+	"github.com/metacubex/mihomo/component/resolver"
 
 	"github.com/metacubex/quic-go"
 	"github.com/metacubex/tls"
@@ -58,8 +60,14 @@ func DialQuic(ctx context.Context, address string, opts []dialer.Option, pDialer
 			return quicNetConn{Conn: quicConn, pc: packetConn}, nil
 		})),
 	)
+	ctxAliveBeforeDial := ctx.Err() == nil
 	c, err := d.DialContext(ctx, "udp", address)
 	if err != nil {
+		if ctxAliveBeforeDial && !errors.Is(ctx.Err(), context.Canceled) {
+			if host, _, splitErr := net.SplitHostPort(address); splitErr == nil {
+				resolver.EvictProxyHost(host)
+			}
+		}
 		return nil, nil, err
 	}
 	nc := c.(quicNetConn)

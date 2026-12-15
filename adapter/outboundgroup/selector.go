@@ -167,6 +167,16 @@ func (s *Selector) Proxies() []C.Proxy {
 	return s.GetProxies(false)
 }
 
+func (s *Selector) TestURL() string {
+	if s.testUrl != C.DefaultTestURL {
+		return s.testUrl
+	}
+	return ""
+}
+
+func (s *Selector) ExpectedStatus() string { return "" }
+func (s *Selector) Fixed() string          { return "" }
+
 func NewSelector(option GroupCommonOption, selectorOption SelectorOption, emptyFallback C.Proxy, providers []P.ProxyProvider) (*Selector, error) {
 	return &Selector{
 		GroupBase: NewGroupBase(GroupBaseOption{

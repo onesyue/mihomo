@@ -18,6 +18,9 @@ type ProxyGroup interface {
 
 	Hidden() bool
 	Icon() string
+	TestURL() string
+	ExpectedStatus() string
+	Fixed() string
 
 	URLTest(ctx context.Context, url string, expectedStatus utils.IntRanges[uint16]) (mp map[string]uint16, err error)
 }
