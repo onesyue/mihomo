@@ -31,6 +31,24 @@ type TrackerInfo struct {
 	ProviderChain C.Chain      `json:"providerChains"`
 	Rule          string       `json:"rule"`
 	RulePayload   string       `json:"rulePayload"`
+
+	// lastActive is the UnixNano of the newest byte moved in either direction.
+	// Not serialized: the /connections API shape stays upstream-compatible.
+	lastActive atomic.Int64
+}
+
+// touch records traffic now. One monotonic clock read per I/O call is
+// negligible next to the syscall it accompanies.
+func (t *TrackerInfo) touch() {
+	t.lastActive.Store(time.Now().UnixNano())
+}
+
+// LastActive is when the connection last moved a byte; Start until it does.
+func (t *TrackerInfo) LastActive() time.Time {
+	if v := t.lastActive.Load(); v != 0 {
+		return time.Unix(0, v)
+	}
+	return t.Start
 }
 
 type tcpTracker struct {
@@ -56,6 +74,7 @@ func (tt *tcpTracker) Read(b []byte) (int, error) {
 		tt.manager.PushDownloaded(download)
 	}
 	tt.DownloadTotal.Add(download)
+	tt.touch()
 	return n, err
 }
 
@@ -66,6 +85,7 @@ func (tt *tcpTracker) ReadBuffer(buffer *buf.Buffer) (err error) {
 		tt.manager.PushDownloaded(download)
 	}
 	tt.DownloadTotal.Add(download)
+	tt.touch()
 	return
 }
 
@@ -75,6 +95,7 @@ func (tt *tcpTracker) UnwrapReader() (io.Reader, []N.CountFunc) {
 			tt.manager.PushDownloaded(download)
 		}
 		tt.DownloadTotal.Add(download)
+		tt.touch()
 	}}
 }
 
@@ -85,6 +106,7 @@ func (tt *tcpTracker) Write(b []byte) (int, error) {
 		tt.manager.PushUploaded(upload)
 	}
 	tt.UploadTotal.Add(upload)
+	tt.touch()
 	return n, err
 }
 
@@ -95,6 +117,7 @@ func (tt *tcpTracker) WriteBuffer(buffer *buf.Buffer) (err error) {
 		tt.manager.PushUploaded(upload)
 	}
 	tt.UploadTotal.Add(upload)
+	tt.touch()
 	return
 }
 
@@ -104,6 +127,7 @@ func (tt *tcpTracker) UnwrapWriter() (io.Writer, []N.CountFunc) {
 			tt.manager.PushUploaded(upload)
 		}
 		tt.UploadTotal.Add(upload)
+		tt.touch()
 	}}
 }
 
@@ -176,6 +200,7 @@ func (ut *udpTracker) ReadFrom(b []byte) (int, net.Addr, error) {
 		ut.manager.PushDownloaded(download)
 	}
 	ut.DownloadTotal.Add(download)
+	ut.touch()
 	return n, addr, err
 }
 
@@ -186,6 +211,7 @@ func (ut *udpTracker) WaitReadFrom() (data []byte, put func(), addr net.Addr, er
 		ut.manager.PushDownloaded(download)
 	}
 	ut.DownloadTotal.Add(download)
+	ut.touch()
 	return
 }
 
@@ -196,6 +222,7 @@ func (ut *udpTracker) WriteTo(b []byte, addr net.Addr) (int, error) {
 		ut.manager.PushUploaded(upload)
 	}
 	ut.UploadTotal.Add(upload)
+	ut.touch()
 	return n, err
 }
 

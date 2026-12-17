@@ -43,6 +43,7 @@ var (
 	udpQueues     []chan C.PacketAdapter
 	natTable      = nat.New()
 	rules         []C.Rule
+	prependRules  []C.Rule
 	listeners     = make(map[string]C.InboundListener)
 	subRules      map[string][]C.Rule
 	proxies       = make(map[string]C.Proxy)
@@ -200,6 +201,23 @@ func Rules() []C.Rule {
 
 func Listeners() map[string]C.InboundListener {
 	return listeners
+}
+
+// SetPrependRules installs embedder policy rules that are evaluated before
+// the configured rules on every match. They survive UpdateRules (config
+// reloads) and are not listed by Rules(). A rule whose adapter is missing or
+// cannot carry the connection falls through to the configured rules.
+func SetPrependRules(newRules []C.Rule) {
+	configMux.Lock()
+	prependRules = slices.Clone(newRules)
+	configMux.Unlock()
+}
+
+// PrependRules returns a copy of the installed embedder policy rules.
+func PrependRules() []C.Rule {
+	configMux.RLock()
+	defer configMux.RUnlock()
+	return slices.Clone(prependRules)
 }
 
 // UpdateRules handle update rules
@@ -702,34 +720,37 @@ func match(metadata *C.Metadata, helper C.RuleMatchHelper) (C.Proxy, C.Rule, err
 		helper = helper.WithRuleHost(metadata)
 		var rematchProxy C.Proxy
 		var rematchRule C.Rule
-	GetRules:
-		for _, rule := range getRules(metadata) {
-			if matched, ada := rule.Match(metadata, helper); matched {
-				adapter, ok := proxies[ada]
-				if !ok {
-					continue
-				}
-
-				// parse multi-layer nesting
-				for adapter := adapter; adapter != nil; adapter = adapter.Unwrap(metadata, false) {
-					if adapter.Type() == C.Pass {
-						log.Debugln("%s match Pass rule", adapter.Name())
-						continue GetRules
+	ScanRules:
+		for _, ruleSet := range [2][]C.Rule{prependRules, getRules(metadata)} {
+		GetRules:
+			for _, rule := range ruleSet {
+				if matched, ada := rule.Match(metadata, helper); matched {
+					adapter, ok := proxies[ada]
+					if !ok {
+						continue
 					}
-					if adapter.Type() == C.Rematch {
-						log.Debugln("%s match Rematch rule", adapter.Name())
-						rematchProxy = adapter
-						rematchRule = rule
-						break GetRules
+
+					// parse multi-layer nesting
+					for adapter := adapter; adapter != nil; adapter = adapter.Unwrap(metadata, false) {
+						if adapter.Type() == C.Pass {
+							log.Debugln("%s match Pass rule", adapter.Name())
+							continue GetRules
+						}
+						if adapter.Type() == C.Rematch {
+							log.Debugln("%s match Rematch rule", adapter.Name())
+							rematchProxy = adapter
+							rematchRule = rule
+							break ScanRules
+						}
 					}
-				}
 
-				if metadata.NetWork == C.UDP && !adapter.SupportUDP() {
-					log.Debugln("%s UDP is not supported", adapter.Name())
-					continue
-				}
+					if metadata.NetWork == C.UDP && !adapter.SupportUDP() {
+						log.Debugln("%s UDP is not supported", adapter.Name())
+						continue
+					}
 
-				return adapter, rule, nil
+					return adapter, rule, nil
+				}
 			}
 		}
 		if rematchProxy != nil {
