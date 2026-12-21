@@ -138,7 +138,7 @@ func applyConfig(cfg *config.Config, force, requireTun bool) error {
 	updateUpdater(cfg)
 
 	resolver.ResetConnection()
-	go tunnel.PreWarmActiveOutbounds()
+	tunnel.PreWarmActiveOutbounds()
 	return nil
 }
 

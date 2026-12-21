@@ -174,7 +174,7 @@ func TestPreWarmActiveOutboundsAndPreWarmProxyLifecycle(t *testing.T) {
 	origProxies := proxies
 	origProviders := providers
 	origRules := rules
-	origMode := mode
+	origMode := Mode()
 	configMux.RUnlock()
 	origStatus := Status()
 	t.Cleanup(func() {

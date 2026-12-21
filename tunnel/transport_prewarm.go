@@ -108,7 +108,7 @@ type preWarmTarget struct {
 
 func collectActivePreWarmTargets() []preWarmTarget {
 	configMux.RLock()
-	currentMode := mode
+	currentMode := Mode()
 	if currentMode == Direct || len(proxies) == 0 {
 		configMux.RUnlock()
 		return nil
