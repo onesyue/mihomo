@@ -6,6 +6,7 @@ import (
 	"crypto/subtle"
 	"encoding/binary"
 	"errors"
+	"io"
 	randv2 "math/rand/v2"
 	"net"
 	"net/netip"
@@ -53,6 +54,15 @@ const (
 // with zero authenticated packets received from the server before new streams
 // evict the dead session and dial a fresh 0-RTT connection.
 var hy2DeadPathTimeout = 15 * time.Second
+
+// hy2ReactiveHopThreshold and hy2ReactiveHopCooldown govern zero-drop reactive
+// UDP port-hopping when len(serverPorts) > 1 (strictly < hy2DeadPathTimeout).
+const (
+	hy2ReactiveHopThreshold = 2500 * time.Millisecond
+	hy2ReactiveHopCooldown  = 1500 * time.Millisecond
+)
+
+var errHY2DeadPath = errors.New("hysteria2: dead path evicted")
 
 func normalizeHY2UDPMTU(mtu int) int {
 	if mtu <= 0 {
@@ -584,18 +594,18 @@ func (g *geckoPacketConn) Close() error {
 	return g.PacketConn.Close()
 }
 
+var _ N.DeferredHandshakeConn = (*hy2HandshakeStreamConn)(nil)
+
 type hy2HandshakeStreamConn struct {
 	net.Conn
 	owner         *Hysteria2
 	qc            *quic.Conn
 	threshold     time.Duration
 	firstReadDone atomic.Bool
+	evicted       atomic.Bool
 }
 
 func newHY2HandshakeStreamConn(c net.Conn, owner *Hysteria2, qc *quic.Conn, threshold time.Duration) net.Conn {
-	if qc == nil || threshold <= 0 {
-		return c
-	}
 	return &hy2HandshakeStreamConn{
 		Conn:      c,
 		owner:     owner,
@@ -612,62 +622,92 @@ func (s *hy2HandshakeStreamConn) NeedHandshake() bool {
 	return N.NeedHandshake(s.Conn)
 }
 
+func (s *hy2HandshakeStreamConn) HandshakeOnFirstRead() bool {
+	return true
+}
+
+func (s *hy2HandshakeStreamConn) nextReadCheckDelay(unanswered time.Duration) time.Duration {
+	wait := s.threshold - unanswered
+	if s.owner != nil && s.owner.canReactivePortHop() {
+		if hopWait := s.owner.nextReactiveHopDelay(unanswered); hopWait > 0 && hopWait < wait {
+			wait = hopWait
+		}
+	}
+	if wait < 10*time.Millisecond {
+		wait = 10 * time.Millisecond
+	}
+	return wait
+}
+
 func (s *hy2HandshakeStreamConn) Read(p []byte) (int, error) {
 	if s.firstReadDone.Load() {
 		return s.Conn.Read(p)
 	}
 
-	if s.qc.Context().Err() == nil {
-		wait := s.threshold
-		if unanswered := s.qc.UnansweredAckElicitingDuration(); unanswered > 0 {
-			if unanswered >= s.threshold {
+	if s.qc != nil && s.threshold > 0 && s.qc.Context().Err() == nil {
+		unanswered := s.qc.UnansweredAckElicitingDuration()
+		if unanswered >= s.threshold {
+			s.evicted.Store(true)
+			if s.owner != nil {
 				s.owner.evictQUICConn(s.qc)
-			} else {
-				wait = s.threshold - unanswered
 			}
-		}
-		if s.qc.Context().Err() == nil {
-			var timerMu sync.Mutex
-			var stopped bool
-			var timer *time.Timer
-			var onTimeout func()
-			onTimeout = func() {
-				timerMu.Lock()
-				defer timerMu.Unlock()
-				if stopped || s.firstReadDone.Load() || s.qc.Context().Err() != nil {
-					return
-				}
-				unanswered := s.qc.UnansweredAckElicitingDuration()
-				if unanswered >= s.threshold {
-					s.owner.evictQUICConn(s.qc)
-					return
-				}
-				next := s.threshold - unanswered
-				if next < 10*time.Millisecond {
-					next = 10 * time.Millisecond
-				}
-				if timer != nil {
-					timer.Reset(next)
-				}
+		} else {
+			if s.owner != nil {
+				s.owner.maybeReactivePortHop(s.qc)
 			}
-			timerMu.Lock()
-			timer = time.AfterFunc(wait, onTimeout)
-			timerMu.Unlock()
-			defer func() {
-				timerMu.Lock()
-				stopped = true
-				if timer != nil {
-					timer.Stop()
+			wait := s.nextReadCheckDelay(unanswered)
+			if s.qc.Context().Err() == nil {
+				var timerMu sync.Mutex
+				var stopped bool
+				var timer *time.Timer
+				var onTimeout func()
+				onTimeout = func() {
+					timerMu.Lock()
+					defer timerMu.Unlock()
+					if stopped || s.firstReadDone.Load() || s.qc.Context().Err() != nil {
+						return
+					}
+					curUnanswered := s.qc.UnansweredAckElicitingDuration()
+					if curUnanswered >= s.threshold {
+						s.evicted.Store(true)
+						if s.owner != nil {
+							s.owner.evictQUICConn(s.qc)
+						}
+						return
+					}
+					if s.owner != nil {
+						s.owner.maybeReactivePortHop(s.qc)
+					}
+					next := s.nextReadCheckDelay(curUnanswered)
+					if timer != nil {
+						timer.Reset(next)
+					}
 				}
+				timerMu.Lock()
+				timer = time.AfterFunc(wait, onTimeout)
 				timerMu.Unlock()
-			}()
+				defer func() {
+					timerMu.Lock()
+					stopped = true
+					if timer != nil {
+						timer.Stop()
+					}
+					timerMu.Unlock()
+				}()
+			}
 		}
 	}
 
 	n, err := s.Conn.Read(p)
 	s.firstReadDone.Store(true)
-	if err != nil && s.qc.UnansweredAckElicitingDuration() >= s.threshold {
-		s.owner.evictQUICConn(s.qc)
+	if s.qc != nil && s.threshold > 0 && err != nil && s.qc.UnansweredAckElicitingDuration() >= s.threshold {
+		s.evicted.Store(true)
+		if s.owner != nil {
+			s.owner.evictQUICConn(s.qc)
+		}
+	}
+	if n == 0 && s.evicted.Load() && (err == nil || errors.Is(err, io.EOF)) {
+		err = errHY2DeadPath
 	}
 	return n, err
 }

@@ -39,7 +39,7 @@ func (f *Fallback) DialContext(ctx context.Context, metadata *C.Metadata) (C.Con
 	}
 
 	if N.NeedHandshake(c) {
-		c = callback.NewFirstWriteCallBackConn(c, func(err error) {
+		c = callback.NewHandshakeCallBackConn(c, func(err error) {
 			if err == nil {
 				f.onDialSuccess()
 			} else {

@@ -120,6 +120,21 @@ func (s *Selector) UpdateSelection(name string, matches func(string) bool, persi
 	return "", errors.New("proxy not exist")
 }
 
+// CanSelect reports whether this selector is unretired and currently contains name.
+func (s *Selector) CanSelect(name string) bool {
+	s.selectionMu.Lock()
+	defer s.selectionMu.Unlock()
+	if s.selectionRetired {
+		return false
+	}
+	for _, proxy := range s.GetProxies(false) {
+		if proxy.Name() == name {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Selector) Set(name string) error {
 	_, err := s.UpdateSelection(name, nil, nil)
 	return err

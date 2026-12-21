@@ -2,8 +2,10 @@ package recoveryprobe
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -182,4 +184,174 @@ func TestProbeZeroInitialPauseAndInterAttemptJitterOnlyOnRetry(t *testing.T) {
 	if res3.Status != "cancelled" || res3.Attempted != 0 {
 		t.Fatalf("expected cancelled with 0 attempts, got %+v", res3)
 	}
+}
+
+func TestProbeMultiProtocolCandidatesAndSingleOwnerCommitFlag(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+
+	type memberDef struct {
+		name string
+		kind C.AdapterType
+		fail bool
+		via  string
+	}
+	defs := []memberDef{
+		{name: "current-hy2", kind: C.Hysteria2, fail: true},
+		{name: "direct-skip", kind: C.Direct, fail: false},
+		{name: "reject-skip", kind: C.Reject, fail: false},
+		{name: "chained-skip", kind: C.Trojan, fail: false, via: "upstream-group"},
+		{name: "trojan-dead", kind: C.Trojan, fail: true},
+		{name: "ss-dead", kind: C.Shadowsocks, fail: true},
+		{name: "vmess-good", kind: C.Vmess, fail: false},
+		{name: "tuic-good", kind: C.Tuic, fail: false},
+		{name: "anytls-good", kind: C.AnyTLS, fail: false},
+	}
+
+	proxies := make(map[string]C.Proxy)
+	leaves := make(map[string]*chainedTestProbeLeaf)
+	members := make([]C.Proxy, 0, len(defs))
+	for _, d := range defs {
+		leaf := &chainedTestProbeLeaf{
+			testProbeLeaf: testProbeLeaf{
+				Base:    outbound.NewBase(outbound.BaseOption{Name: d.name, Type: d.kind}),
+				address: srv.Listener.Addr().String(),
+				fail:    d.fail,
+			},
+			via: d.via,
+		}
+		wrapped := adapter.NewProxy(leaf)
+		proxies[d.name] = wrapped
+		leaves[d.name] = leaf
+		members = append(members, wrapped)
+	}
+
+	hc := provider.NewHealthCheck(members, "", 0, 0, true, nil)
+	pd, err := provider.NewCompatibleProvider("multi-proto-provider", members, hc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pd.Close()
+
+	sel, err := outboundgroup.NewSelector(
+		outboundgroup.GroupCommonOption{Name: "main"},
+		outboundgroup.SelectorOption{DefaultSelected: "current-hy2"},
+		members[0],
+		[]P.ProxyProvider{pd},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxies["main"] = adapter.NewProxy(sel)
+
+	engine := New(
+		func(name string) (C.Proxy, bool) {
+			p, ok := proxies[name]
+			return p, ok
+		},
+		func() bool { return true },
+	)
+	engine.SetTargetForTest(srv.URL)
+	engine.SetPauseForTest(func() time.Duration { return 0 })
+
+	// 1) HTTP request with "commit": false probes Trojan (fail) -> Shadowsocks (fail) -> Vmess (ok),
+	//    skips Direct/Reject/chained leaves, reports protocol_attempts accurately, and DOES NOT mutate sel.Now()!
+	reqBody := `{
+		"schema": 1,
+		"episode": "ep-multi-nocommit",
+		"root": "main",
+		"current": {"group": "main", "selection": "current-hy2"},
+		"probe_target": "default-204",
+		"commit": false,
+		"candidates": [
+			{"group": "main", "node": "direct-skip"},
+			{"group": "main", "node": "reject-skip"},
+			{"group": "main", "node": "chained-skip"},
+			{"group": "main", "node": "trojan-dead"},
+			{"group": "main", "node": "ss-dead"},
+			{"group": "main", "node": "vmess-good"},
+			{"group": "main", "node": "tuic-good"}
+		]
+	}`
+	rec := httptest.NewRecorder()
+	engine.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/yuelink/recovery/probe", strings.NewReader(reqBody)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var res Result
+	if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil {
+		t.Fatal(err)
+	}
+	// Eligible = current-hy2 + trojan-dead + ss-dead + vmess-good + tuic-good + anytls-good = 6
+	if res.Status != "healthy_candidate" || !res.CheckedThisEpisode || res.Eligible != 6 ||
+		res.Attempted != 3 || res.Failed != 2 || res.Unattempted != 3 {
+		t.Fatalf("unexpected multi-protocol result: %+v", res)
+	}
+	if len(res.Route) != 1 || res.Route[0] != (Selection{Group: "main", Selection: "vmess-good"}) {
+		t.Fatalf("unexpected route: %+v", res.Route)
+	}
+	if res.ProtocolAttempts["trojan"] != 1 || res.ProtocolAttempts["shadowsocks"] != 1 || res.ProtocolAttempts["vmess"] != 1 {
+		t.Fatalf("unexpected protocol_attempts: %+v", res.ProtocolAttempts)
+	}
+	if sel.Now() != "current-hy2" {
+		t.Fatalf("commit=false must preserve single-owner selector state, but sel.Now()=%s", sel.Now())
+	}
+	if leaves["direct-skip"].calls.Load() != 0 || leaves["reject-skip"].calls.Load() != 0 || leaves["chained-skip"].calls.Load() != 0 {
+		t.Fatal("Direct/Reject/chained leaf must never be dialed")
+	}
+
+	// 2) Tuic & AnyTLS are also admitted cleanly; DryRun=true skips commit, default (omitted) commits selector.
+	resDry := engine.Probe(context.Background(), Request{
+		Schema:      1,
+		Episode:     "ep-tuic-dryrun",
+		Root:        "main",
+		Current:     Selection{Group: "main", Selection: "current-hy2"},
+		ProbeTarget: "default-204",
+		DryRun:      true,
+		Candidates:  []Candidate{{Group: "main", Node: "tuic-good"}},
+	})
+	if resDry.Status != "healthy_candidate" || resDry.ProtocolAttempts["tuic"] != 1 || sel.Now() != "current-hy2" {
+		t.Fatalf("tuic dry-run unexpected: res=%+v sel=%s", resDry, sel.Now())
+	}
+
+	resCommit := engine.Probe(context.Background(), Request{
+		Schema:      1,
+		Episode:     "ep-anytls-default-commit",
+		Root:        "main",
+		Current:     Selection{Group: "main", Selection: "current-hy2"},
+		ProbeTarget: "default-204",
+		Candidates:  []Candidate{{Group: "main", Node: "anytls-good"}},
+	})
+	if resCommit.Status != "healthy_candidate" || resCommit.ProtocolAttempts["anytls"] != 1 || sel.Now() != "anytls-good" {
+		t.Fatalf("anytls default commit unexpected: res=%+v sel=%s", resCommit, sel.Now())
+	}
+
+	// 3) Contradictory commit=true + dry_run=true is rejected as invalid_request.
+	trueVal := true
+	badRes := engine.Probe(context.Background(), Request{
+		Schema:      1,
+		Episode:     "ep-contradiction",
+		Root:        "main",
+		Current:     Selection{Group: "main", Selection: "anytls-good"},
+		ProbeTarget: "default-204",
+		Commit:      &trueVal,
+		DryRun:      true,
+		Candidates:  []Candidate{{Group: "main", Node: "vmess-good"}},
+	})
+	if badRes.Status != "invalid_request" {
+		t.Fatalf("expected invalid_request for contradictory commit/dry_run, got %+v", badRes)
+	}
+}
+
+type chainedTestProbeLeaf struct {
+	testProbeLeaf
+	via string
+}
+
+func (p *chainedTestProbeLeaf) ProxyInfo() C.ProxyInfo {
+	info := p.Base.ProxyInfo()
+	info.DialerProxy = p.via
+	return info
 }

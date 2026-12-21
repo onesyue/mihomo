@@ -64,7 +64,7 @@ func (u *URLTest) DialContext(ctx context.Context, metadata *C.Metadata) (c C.Co
 	}
 
 	if N.NeedHandshake(c) {
-		c = callback.NewFirstWriteCallBackConn(c, func(err error) {
+		c = callback.NewHandshakeCallBackConn(c, func(err error) {
 			if err == nil {
 				u.onDialSuccess()
 			} else {
@@ -100,6 +100,66 @@ func (u *URLTest) healthCheck() {
 	u.fastSingle.Reset()
 }
 
+const (
+	urlTestFailPenaltyMS    uint32 = 180
+	urlTestHistoryWindow           = 4
+	urlTestMaxMeasuredDelay uint32 = 0xfffe
+	urlTestUntestedDelay    uint32 = 0xffff
+	urlTestDeadDelay        uint32 = 0x7fffffff
+)
+
+type testUrlDelayHistoryProvider interface {
+	DelayHistoryForTestUrl(url string) []C.DelayHistory
+}
+
+func (u *URLTest) effectiveDelay(proxy C.Proxy) uint32 {
+	if proxy == nil || !proxy.AliveForTestUrl(u.testUrl) {
+		return urlTestDeadDelay
+	}
+	latest := proxy.LastDelayForTestUrl(u.testUrl)
+	if latest == 0 || latest == 0xffff {
+		return urlTestUntestedDelay
+	}
+
+	var recentFailCount uint32
+	minDelay := latest
+	maxDelay := latest
+
+	if hp, ok := proxy.(testUrlDelayHistoryProvider); ok {
+		history := hp.DelayHistoryForTestUrl(u.testUrl)
+		if len(history) > urlTestHistoryWindow {
+			history = history[len(history)-urlTestHistoryWindow:]
+		}
+		if len(history) > 0 {
+			haveSample := false
+			for _, entry := range history {
+				if entry.Delay == 0 || entry.Delay == 0xffff {
+					recentFailCount++
+					continue
+				}
+				if !haveSample {
+					minDelay = entry.Delay
+					maxDelay = entry.Delay
+					haveSample = true
+					continue
+				}
+				if entry.Delay < minDelay {
+					minDelay = entry.Delay
+				}
+				if entry.Delay > maxDelay {
+					maxDelay = entry.Delay
+				}
+			}
+		}
+	}
+
+	effective := uint32(latest) + recentFailCount*urlTestFailPenaltyMS + uint32(maxDelay-minDelay)/2
+	if effective > urlTestMaxMeasuredDelay {
+		return urlTestMaxMeasuredDelay
+	}
+	return effective
+}
+
 func (u *URLTest) fast(touch bool) C.Proxy {
 	elm, _, shared := u.fastSingle.Do(func() (C.Proxy, error) {
 		u.automaticSelection.mu.Lock()
@@ -125,7 +185,7 @@ func (u *URLTest) fast(touch bool) C.Proxy {
 		}
 
 		fast := proxies[0]
-		minDelay := fast.LastDelayForTestUrl(u.testUrl)
+		minDelay := u.effectiveDelay(fast)
 		fastNotExist := u.fastNode == nil || u.fastNode.Name() != fast.Name()
 
 		for _, proxy := range proxies[1:] {
@@ -137,7 +197,7 @@ func (u *URLTest) fast(touch bool) C.Proxy {
 				continue
 			}
 
-			delay := proxy.LastDelayForTestUrl(u.testUrl)
+			delay := u.effectiveDelay(proxy)
 			if delay < minDelay {
 				fast = proxy
 				minDelay = delay
@@ -145,7 +205,7 @@ func (u *URLTest) fast(touch bool) C.Proxy {
 
 		}
 		// tolerance
-		if u.fastNode == nil || fastNotExist || !u.fastNode.AliveForTestUrl(u.testUrl) || u.fastNode.LastDelayForTestUrl(u.testUrl) > fast.LastDelayForTestUrl(u.testUrl)+u.tolerance {
+		if u.fastNode == nil || fastNotExist || !u.fastNode.AliveForTestUrl(u.testUrl) || u.effectiveDelay(u.fastNode) > minDelay+uint32(u.tolerance) {
 			u.fastNode = fast
 		}
 		return u.fastNode, nil

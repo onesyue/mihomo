@@ -46,11 +46,26 @@ func NewDeadlineConn(conn net.Conn) ExtendedConn {
 	return deadline.NewConn(conn)
 }
 
+// DeferredHandshakeConn is implemented by multiplexed stream wrappers (such as
+// Hysteria2 over QUIC) whose initial Write only buffers request framing locally
+// and whose remote handshake outcome is only established upon the first Read
+// response (or an earlier Write failure).
+type DeferredHandshakeConn interface {
+	HandshakeOnFirstRead() bool
+}
+
 func NeedHandshake(conn any) bool {
 	if earlyConn, isEarlyConn := common.Cast[network.EarlyConn](conn); isEarlyConn && earlyConn.NeedHandshake() {
 		return true
 	}
-	return false
+	return NeedFirstReadHandshake(conn)
+}
+
+func NeedFirstReadHandshake(conn any) bool {
+	_, ok := FindUpstream(conn, func(d DeferredHandshakeConn) bool {
+		return d.HandshakeOnFirstRead()
+	})
+	return ok
 }
 
 type CountFunc = network.CountFunc

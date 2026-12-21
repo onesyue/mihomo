@@ -3,6 +3,7 @@ package route
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/netip"
 	"strings"
@@ -51,7 +52,10 @@ func (c *trackedClosableConn) Close() error {
 	return nil
 }
 
+var standaloneProbeTestSeq atomic.Int64
+
 func TestYueLinkRecoveryProbeRouteMountedInStandaloneController(t *testing.T) {
+	runID := standaloneProbeTestSeq.Add(1)
 	origProxies := tunnel.Proxies()
 	origProviders := tunnel.Providers()
 	origStatus := tunnel.Status()
@@ -89,7 +93,7 @@ func TestYueLinkRecoveryProbeRouteMountedInStandaloneController(t *testing.T) {
 	// 3) While standalone tunnel status is Suspend, a valid schema-1 request returns 503 unavailable.
 	SetYueLinkRecoveryReady(nil)
 	tunnel.OnSuspend()
-	suspendBody := `{"schema":1,"episode":"ep_standalone_suspend","root":"PROXY","current":{"group":"PROXY","selection":"hy2-bad"},"probe_target":"default-204","candidates":[]}`
+	suspendBody := fmt.Sprintf(`{"schema":1,"episode":"ep_standalone_suspend_%d","root":"PROXY","current":{"group":"PROXY","selection":"hy2-bad"},"probe_target":"default-204","candidates":[]}`, runID)
 	suspendReq := httptest.NewRequest(http.MethodPost, "/yuelink/recovery/probe", strings.NewReader(suspendBody))
 	suspendReq.Header.Set("Authorization", "Bearer desktop-tun-secret")
 	suspendRec := httptest.NewRecorder()
@@ -112,8 +116,12 @@ func TestYueLinkRecoveryProbeRouteMountedInStandaloneController(t *testing.T) {
 		Base: outbound.NewBase(outbound.BaseOption{Name: "vless-good", Type: C.Vless}),
 		addr: srv204.Listener.Addr().String(),
 	})
-	hc := provider.NewHealthCheck([]C.Proxy{badLeaf, goodLeaf}, srv204.URL, 5000, 0, true, nil)
-	pd, err := provider.NewCompatibleProvider("standalone-provider", []C.Proxy{badLeaf, goodLeaf}, hc)
+	trojanLeaf := adapter.NewProxy(&routeProbeLeaf{
+		Base: outbound.NewBase(outbound.BaseOption{Name: "trojan-good", Type: C.Trojan}),
+		addr: srv204.Listener.Addr().String(),
+	})
+	hc := provider.NewHealthCheck([]C.Proxy{badLeaf, goodLeaf, trojanLeaf}, srv204.URL, 5000, 0, true, nil)
+	pd, err := provider.NewCompatibleProvider("standalone-provider", []C.Proxy{badLeaf, goodLeaf, trojanLeaf}, hc)
 	require.NoError(t, err)
 	defer pd.Close()
 
@@ -129,15 +137,16 @@ func TestYueLinkRecoveryProbeRouteMountedInStandaloneController(t *testing.T) {
 
 	tunnel.UpdateProxies(
 		map[string]C.Proxy{
-			"PROXY":      rootProxy,
-			"hy2-bad":    badLeaf,
-			"vless-good": goodLeaf,
+			"PROXY":       rootProxy,
+			"hy2-bad":     badLeaf,
+			"vless-good":  goodLeaf,
+			"trojan-good": trojanLeaf,
 		},
 		map[string]P.ProxyProvider{"standalone-provider": pd},
 	)
 	tunnel.OnRunning()
 
-	runBody := `{"schema":1,"episode":"ep_standalone_ok","root":"PROXY","current":{"group":"PROXY","selection":"hy2-bad"},"probe_target":"default-204","candidates":[{"group":"PROXY","node":"vless-good"}]}`
+	runBody := fmt.Sprintf(`{"schema":1,"episode":"ep_standalone_ok_%d","root":"PROXY","current":{"group":"PROXY","selection":"hy2-bad"},"probe_target":"default-204","candidates":[{"group":"PROXY","node":"vless-good"}]}`, runID)
 	runReq := httptest.NewRequest(http.MethodPost, "/yuelink/recovery/probe", strings.NewReader(runBody))
 	runReq.Header.Set("Authorization", "Bearer desktop-tun-secret")
 	runRec := httptest.NewRecorder()
@@ -148,6 +157,17 @@ func TestYueLinkRecoveryProbeRouteMountedInStandaloneController(t *testing.T) {
 		Status string `json:"status"`
 	}
 	require.NoError(t, json.Unmarshal(runRec.Body.Bytes(), &decoded))
+	require.Equal(t, "healthy_candidate", decoded.Status)
+	require.Equal(t, "vless-good", sel.Now())
+
+	// 5) Multi-protocol (Trojan) probe with "commit": false returns healthy_candidate without mutating sel.Now().
+	noCommitBody := fmt.Sprintf(`{"schema":1,"episode":"ep_standalone_trojan_nocommit_%d","root":"PROXY","current":{"group":"PROXY","selection":"vless-good"},"probe_target":"default-204","commit":false,"candidates":[{"group":"PROXY","node":"trojan-good"}]}`, runID)
+	noCommitReq := httptest.NewRequest(http.MethodPost, "/yuelink/recovery/probe", strings.NewReader(noCommitBody))
+	noCommitReq.Header.Set("Authorization", "Bearer desktop-tun-secret")
+	noCommitRec := httptest.NewRecorder()
+	mux.ServeHTTP(noCommitRec, noCommitReq)
+	require.Equal(t, http.StatusOK, noCommitRec.Code)
+	require.NoError(t, json.Unmarshal(noCommitRec.Body.Bytes(), &decoded))
 	require.Equal(t, "healthy_candidate", decoded.Status)
 	require.Equal(t, "vless-good", sel.Now())
 }

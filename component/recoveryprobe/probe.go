@@ -46,6 +46,18 @@ type Request struct {
 	Current     Selection   `json:"current"`
 	ProbeTarget string      `json:"probe_target"`
 	Candidates  []Candidate `json:"candidates"`
+	Commit      *bool       `json:"commit,omitempty"`
+	DryRun      bool        `json:"dry_run,omitempty"`
+}
+
+func (r Request) shouldCommit() bool {
+	if r.DryRun {
+		return false
+	}
+	if r.Commit != nil {
+		return *r.Commit
+	}
+	return true
 }
 
 type Result struct {
@@ -152,7 +164,8 @@ func writeResult(w http.ResponseWriter, status int, result Result) {
 func validRequest(r Request) bool {
 	if r.Schema != 1 || !episodePattern.MatchString(r.Episode) || r.Root == "" ||
 		r.Current.Group == "" || r.Current.Selection == "" ||
-		r.ProbeTarget != "default-204" || len(r.Candidates) > MaxHints {
+		r.ProbeTarget != "default-204" || len(r.Candidates) > MaxHints ||
+		(r.DryRun && r.Commit != nil && *r.Commit) {
 		return false
 	}
 	seen := make(map[routeKey]bool, len(r.Candidates))
@@ -290,7 +303,12 @@ func (e *Engine) Probe(parent context.Context, request Request) Result {
 			result.Status = "stale"
 			return result
 		}
-		if !commitSelection(scope, candidate) {
+		if request.shouldCommit() {
+			if !commitSelection(scope, candidate) {
+				result.Status = "stale"
+				return result
+			}
+		} else if !canCommitSelection(scope, candidate) {
 			result.Status = "stale"
 			return result
 		}
@@ -368,6 +386,16 @@ func protocol(proxy C.Proxy) string {
 		return "vless"
 	case C.Hysteria2:
 		return "hysteria2"
+	case C.Trojan:
+		return "trojan"
+	case C.Shadowsocks:
+		return "shadowsocks"
+	case C.Vmess:
+		return "vmess"
+	case C.Tuic:
+		return "tuic"
+	case C.AnyTLS:
+		return "anytls"
 	}
 	return ""
 }
@@ -395,25 +423,43 @@ func ChooseHealthy(proxies []C.Proxy, url string) (string, error) {
 	return fallback.Now(), nil
 }
 
-func commitSelection(scope *scopeSnapshot, chosen Candidate) bool {
-	childProxy, ok := scope.objects[chosen.Group]
-	if !ok {
-		return false
+func resolveCommitSelectors(scope *scopeSnapshot, chosen Candidate) (childSelector, outerSelector *outboundgroup.Selector, ok bool) {
+	childProxy, exists := scope.objects[chosen.Group]
+	if !exists {
+		return nil, nil, false
 	}
-	childSelector, ok := childProxy.Adapter().(*outboundgroup.Selector)
+	childSelector, ok = childProxy.Adapter().(*outboundgroup.Selector)
 	if !ok {
-		return false
+		return nil, nil, false
 	}
-	var outerSelector *outboundgroup.Selector
 	if chosen.OuterGroup != nil {
-		outerProxy, ok := scope.objects[*chosen.OuterGroup]
-		if !ok {
-			return false
+		outerProxy, exists := scope.objects[*chosen.OuterGroup]
+		if !exists {
+			return nil, nil, false
 		}
 		outerSelector, ok = outerProxy.Adapter().(*outboundgroup.Selector)
 		if !ok {
-			return false
+			return nil, nil, false
 		}
+	}
+	return childSelector, outerSelector, true
+}
+
+func canCommitSelection(scope *scopeSnapshot, chosen Candidate) bool {
+	childSelector, outerSelector, ok := resolveCommitSelectors(scope, chosen)
+	if !ok || !childSelector.CanSelect(chosen.Node) {
+		return false
+	}
+	if outerSelector != nil && !outerSelector.CanSelect(chosen.Group) {
+		return false
+	}
+	return true
+}
+
+func commitSelection(scope *scopeSnapshot, chosen Candidate) bool {
+	childSelector, outerSelector, ok := resolveCommitSelectors(scope, chosen)
+	if !ok {
+		return false
 	}
 	if err := childSelector.Set(chosen.Node); err != nil {
 		return false

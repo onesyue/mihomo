@@ -130,7 +130,7 @@ func (lb *LoadBalance) DialContext(ctx context.Context, metadata *C.Metadata) (c
 	}
 
 	if N.NeedHandshake(c) {
-		c = callback.NewFirstWriteCallBackConn(c, func(err error) {
+		c = callback.NewHandshakeCallBackConn(c, func(err error) {
 			if err == nil {
 				lb.onDialSuccess()
 			} else {
