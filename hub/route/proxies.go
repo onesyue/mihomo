@@ -192,6 +192,7 @@ func updateProxy(w http.ResponseWriter, r *http.Request) {
 		// refresh tray menu
 		go SwitchProxiesCallback(proxy.Name(), req.Name)
 	}
+	go tunnel.PreWarmProxy(proxy)
 	render.NoContent(w, r)
 }
 
@@ -248,6 +249,7 @@ func unfixedProxy(w http.ResponseWriter, r *http.Request) {
 	if selectAble, ok := proxy.Adapter().(outboundgroup.SelectAble); ok && proxy.Type() != C.Selector {
 		selectAble.ForceSet("")
 		cachefile.Cache().SetSelected(proxy.Name(), "")
+		go tunnel.PreWarmProxy(proxy)
 		render.NoContent(w, r)
 		return
 	}

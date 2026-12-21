@@ -24,7 +24,7 @@ const (
 	DefaultTCPTimeout = 5 * time.Second
 	DefaultUDPTimeout = DefaultTCPTimeout
 
-	dualStackFallbackTimeout = 300 * time.Millisecond
+	dualStackFallbackTimeout = 150 * time.Millisecond
 )
 
 var (
@@ -276,8 +276,8 @@ func dualStackDialContext(ctx context.Context, dialFn dialFunc, network string, 
 	}
 
 	preferIPVersion := opt.prefer
-	fallbackTicker := time.NewTicker(dualStackFallbackTimeout)
-	defer fallbackTicker.Stop()
+	fallbackTimer := time.NewTimer(dualStackFallbackTimeout)
+	defer fallbackTimer.Stop()
 
 	results := make(chan dialResult)
 	returned := make(chan struct{})
@@ -316,12 +316,14 @@ func dualStackDialContext(ctx context.Context, dialFn dialFunc, network string, 
 	}()
 
 	var fallback dialResult
+	var fallbackReady bool
 	var errs []error
 
 loop:
 	for {
 		select {
-		case <-fallbackTicker.C:
+		case <-fallbackTimer.C:
+			fallbackReady = true
 			if fallback.error == nil && fallback.Conn != nil {
 				return fallback.Conn, nil
 			}
@@ -338,9 +340,16 @@ loop:
 					}
 					return res.Conn, nil
 				}
+				if fallbackReady {
+					return res.Conn, nil
+				}
 				fallback = res
 			} else {
 				if res.isPrimary {
+					fallbackReady = true
+					if fallback.error == nil && fallback.Conn != nil {
+						return fallback.Conn, nil
+					}
 					errs = append([]error{fmt.Errorf("connect failed: %w", res.error)}, errs...)
 				} else {
 					errs = append(errs, fmt.Errorf("connect failed: %w", res.error))

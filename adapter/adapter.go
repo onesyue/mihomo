@@ -66,6 +66,14 @@ func (p *Proxy) ResetTransport() {
 	}
 }
 
+// PreWarmTransport implements C.TransportPrewarmer
+func (p *Proxy) PreWarmTransport(ctx context.Context) error {
+	if prewarmer, ok := p.ProxyAdapter.(C.TransportPrewarmer); ok {
+		return prewarmer.PreWarmTransport(ctx)
+	}
+	return nil
+}
+
 // AliveForTestUrl implements C.Proxy
 func (p *Proxy) AliveForTestUrl(url string) bool {
 	if state, ok := p.extra.Load(url); ok {

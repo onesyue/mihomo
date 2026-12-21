@@ -411,6 +411,21 @@ func (p *autoCloseProxyAdapter) ResetTransport() {
 	}
 }
 
+func (p *autoCloseProxyAdapter) PreWarmTransport(ctx context.Context) error {
+	if prewarmer, ok := p.ProxyAdapter.(C.TransportPrewarmer); ok {
+		return prewarmer.PreWarmTransport(ctx)
+	}
+	return nil
+}
+
+func (p *autoCloseProxyAdapter) SupportsTransportPreWarm() bool {
+	if probe, ok := p.ProxyAdapter.(interface{ SupportsTransportPreWarm() bool }); ok {
+		return probe.SupportsTransportPreWarm()
+	}
+	_, ok := p.ProxyAdapter.(C.TransportPrewarmer)
+	return ok
+}
+
 func (p *autoCloseProxyAdapter) Close() error {
 	p.closeOnce.Do(func() {
 		log.Debugln("Closing outdated proxy [%s]", p.Name())

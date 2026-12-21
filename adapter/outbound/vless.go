@@ -17,6 +17,7 @@ import (
 	"github.com/metacubex/mihomo/common/utils"
 	"github.com/metacubex/mihomo/component/ca"
 	"github.com/metacubex/mihomo/component/ech"
+	"github.com/metacubex/mihomo/component/resolver"
 	tlsC "github.com/metacubex/mihomo/component/tls"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/transport/gun"
@@ -37,6 +38,10 @@ import (
 	"github.com/metacubex/tls"
 	"github.com/samber/lo"
 )
+
+var _ C.TransportPrewarmer = (*Vless)(nil)
+
+const vlessPreWarmDNSTimeout = 3 * time.Second
 
 type Vless struct {
 	*Base
@@ -438,6 +443,40 @@ func (v *Vless) ProxyInfo() C.ProxyInfo {
 	info := v.Base.ProxyInfo()
 	info.DialerProxy = v.option.DialerProxy
 	return info
+}
+
+// PreWarmTransport primes the proxy-server DNS cache for domain-based VLESS
+// endpoints without opening idle TCP sockets to remote nodes.
+func (v *Vless) PreWarmTransport(ctx context.Context) error {
+	if v == nil || v.Base == nil || resolver.ProxyServerHostResolver == nil {
+		return nil
+	}
+	if v.option != nil && v.option.DialerProxy != "" {
+		return nil
+	}
+	host, _, err := net.SplitHostPort(v.addr)
+	if err != nil {
+		if v.option != nil {
+			host = v.option.Server
+		}
+	}
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return nil
+	}
+	if _, err := netip.ParseAddr(host); err == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	warmCtx, cancel := context.WithTimeout(ctx, vlessPreWarmDNSTimeout)
+	defer cancel()
+	_, err = resolver.LookupIPWithResolver(warmCtx, host, resolver.ProxyServerHostResolver)
+	return err
 }
 
 // Close implements C.ProxyAdapter

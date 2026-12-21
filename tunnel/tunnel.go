@@ -135,6 +135,7 @@ func (t tunnel) RuleUpdateCallback() *utils.Callback[P.RuleProvider] {
 
 func OnSuspend() {
 	status.Store(Suspend)
+	CancelPreWarm()
 }
 
 func OnInnerLoading() {

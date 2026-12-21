@@ -49,7 +49,29 @@ const (
 	// client-side YAML preprocessing.
 	iosHY2MaxStreamReceiveWindow     uint64 = 8 << 20
 	iosHY2MaxConnectionReceiveWindow uint64 = 12 << 20
+
+	// Mainstream full receive windows for Desktop / Android so first-RTT high-BDP
+	// bursts start at 16/32 MiB instead of sing-quic's 8/20 MiB fallback.
+	defaultHY2StreamReceiveWindow     uint64 = 16 << 20
+	defaultHY2ConnectionReceiveWindow uint64 = 32 << 20
+
+	// Default initial BBR CWND in 1350 B QUIC datagrams when option.CWND is unset:
+	// 64 packets (86.4 KB, 2x first-RTT burst) on Desktop/Android and 48 on iOS.
+	defaultHY2InitialCWNDPackets    = 64
+	iosDefaultHY2InitialCWNDPackets = 48
+
+	hy2PreWarmTimeout = 4 * time.Second
 )
+
+func normalizeHY2InitialCWND(goos string, cwnd int) int {
+	if cwnd > 0 {
+		return cwnd
+	}
+	if goos == "ios" {
+		return iosDefaultHY2InitialCWNDPackets
+	}
+	return defaultHY2InitialCWNDPackets
+}
 
 func normalizeHY2HandshakeTimeout(seconds int) time.Duration {
 	if seconds <= 0 {
@@ -72,26 +94,60 @@ func hy2ReceiveWindowsNeedIOSClamp(goos string, cfg *quic.Config) bool {
 		cfg.MaxConnectionReceiveWindow > iosHY2MaxConnectionReceiveWindow
 }
 
+func hy2ReceiveWindowsNeedNormalize(goos string, cfg *quic.Config) bool {
+	if cfg == nil {
+		return false
+	}
+	if goos == "ios" {
+		return hy2ReceiveWindowsNeedIOSClamp(goos, cfg)
+	}
+	return cfg.MaxStreamReceiveWindow == 0 ||
+		cfg.InitialStreamReceiveWindow == 0 ||
+		cfg.InitialStreamReceiveWindow > cfg.MaxStreamReceiveWindow ||
+		cfg.MaxConnectionReceiveWindow == 0 ||
+		cfg.InitialConnectionReceiveWindow == 0 ||
+		cfg.InitialConnectionReceiveWindow > cfg.MaxConnectionReceiveWindow
+}
+
 func clampHY2ReceiveWindowsForGOOS(goos string, cfg *quic.Config) {
-	if goos != "ios" || cfg == nil {
+	if cfg == nil {
 		return
 	}
-	if cfg.InitialStreamReceiveWindow == 0 || cfg.InitialStreamReceiveWindow > iosHY2MaxStreamReceiveWindow {
-		cfg.InitialStreamReceiveWindow = iosHY2MaxStreamReceiveWindow
+	if goos == "ios" {
+		if cfg.InitialStreamReceiveWindow == 0 || cfg.InitialStreamReceiveWindow > iosHY2MaxStreamReceiveWindow {
+			cfg.InitialStreamReceiveWindow = iosHY2MaxStreamReceiveWindow
+		}
+		if cfg.MaxStreamReceiveWindow == 0 || cfg.MaxStreamReceiveWindow > iosHY2MaxStreamReceiveWindow {
+			cfg.MaxStreamReceiveWindow = iosHY2MaxStreamReceiveWindow
+		}
+		if cfg.InitialStreamReceiveWindow > cfg.MaxStreamReceiveWindow {
+			cfg.InitialStreamReceiveWindow = cfg.MaxStreamReceiveWindow
+		}
+		if cfg.InitialConnectionReceiveWindow == 0 || cfg.InitialConnectionReceiveWindow > iosHY2MaxConnectionReceiveWindow {
+			cfg.InitialConnectionReceiveWindow = iosHY2MaxConnectionReceiveWindow
+		}
+		if cfg.MaxConnectionReceiveWindow == 0 || cfg.MaxConnectionReceiveWindow > iosHY2MaxConnectionReceiveWindow {
+			cfg.MaxConnectionReceiveWindow = iosHY2MaxConnectionReceiveWindow
+		}
+		if cfg.InitialConnectionReceiveWindow > cfg.MaxConnectionReceiveWindow {
+			cfg.InitialConnectionReceiveWindow = cfg.MaxConnectionReceiveWindow
+		}
+		return
 	}
-	if cfg.MaxStreamReceiveWindow == 0 || cfg.MaxStreamReceiveWindow > iosHY2MaxStreamReceiveWindow {
-		cfg.MaxStreamReceiveWindow = iosHY2MaxStreamReceiveWindow
+	if cfg.MaxStreamReceiveWindow == 0 {
+		cfg.MaxStreamReceiveWindow = defaultHY2StreamReceiveWindow
 	}
-	if cfg.InitialStreamReceiveWindow > cfg.MaxStreamReceiveWindow {
+	if cfg.InitialStreamReceiveWindow == 0 {
+		cfg.InitialStreamReceiveWindow = min(defaultHY2StreamReceiveWindow, cfg.MaxStreamReceiveWindow)
+	} else if cfg.InitialStreamReceiveWindow > cfg.MaxStreamReceiveWindow {
 		cfg.InitialStreamReceiveWindow = cfg.MaxStreamReceiveWindow
 	}
-	if cfg.InitialConnectionReceiveWindow == 0 || cfg.InitialConnectionReceiveWindow > iosHY2MaxConnectionReceiveWindow {
-		cfg.InitialConnectionReceiveWindow = iosHY2MaxConnectionReceiveWindow
+	if cfg.MaxConnectionReceiveWindow == 0 {
+		cfg.MaxConnectionReceiveWindow = defaultHY2ConnectionReceiveWindow
 	}
-	if cfg.MaxConnectionReceiveWindow == 0 || cfg.MaxConnectionReceiveWindow > iosHY2MaxConnectionReceiveWindow {
-		cfg.MaxConnectionReceiveWindow = iosHY2MaxConnectionReceiveWindow
-	}
-	if cfg.InitialConnectionReceiveWindow > cfg.MaxConnectionReceiveWindow {
+	if cfg.InitialConnectionReceiveWindow == 0 {
+		cfg.InitialConnectionReceiveWindow = min(defaultHY2ConnectionReceiveWindow, cfg.MaxConnectionReceiveWindow)
+	} else if cfg.InitialConnectionReceiveWindow > cfg.MaxConnectionReceiveWindow {
 		cfg.InitialConnectionReceiveWindow = cfg.MaxConnectionReceiveWindow
 	}
 }
@@ -99,6 +155,7 @@ func clampHY2ReceiveWindowsForGOOS(goos string, cfg *quic.Config) {
 var errHY2TransportReset = errors.New("network changed")
 
 var _ C.TransportResetter = (*Hysteria2)(nil)
+var _ C.TransportPrewarmer = (*Hysteria2)(nil)
 
 type Hysteria2 struct {
 	*Base
@@ -410,6 +467,41 @@ func (h *Hysteria2) ListenPacketContext(ctx context.Context, metadata *C.Metadat
 	return NewPacketConn(N.NewThreadSafePacketConn(pc), h), nil
 }
 
+// PreWarmTransport proactively establishes the multiplexed QUIC 1-RTT + /auth
+// session via sing-quic's singleflight offer() with zero extra wire frames.
+func (h *Hysteria2) PreWarmTransport(ctx context.Context) error {
+	if h == nil || h.client == nil {
+		return nil
+	}
+	if qc := h.activeQuicConn.Load(); qc != nil && qc.Context().Err() == nil &&
+		(hy2DeadPathTimeout <= 0 || qc.UnansweredAckElicitingDuration() < hy2DeadPathTimeout) {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	h.evictStaleQUICConn()
+	ctxAliveBeforeDial := ctx.Err() == nil
+	warmCtx, cancel := context.WithTimeout(ctx, hy2PreWarmTimeout)
+	defer cancel()
+	pc, err := h.client.ListenPacket(warmCtx)
+	if pc != nil {
+		_ = pc.Close()
+	}
+	if err != nil {
+		if qc := h.activeQuicConn.Load(); qc != nil && qc.Context().Err() == nil {
+			return nil
+		}
+		h.evictStaleQUICConn()
+		h.maybeEvictServerDNSOnDialFailure(ctxAliveBeforeDial, ctx, err)
+		return err
+	}
+	return nil
+}
+
 // ResetTransport evicts the active reusable QUIC session (and cancels any
 // in-flight handshake bound to the old network path) without tearing down the
 // outbound adapter or its TLS session cache, so the next DialContext or
@@ -581,7 +673,7 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
 			if dialCfg == nil {
 				dialCfg = quicConfig
 			}
-			if !dialCfg.DisablePathMTUDiscovery || dialCfg.InitialPacketSize != hy2QuicInitialPacketSize || hy2ReceiveWindowsNeedIOSClamp(runtime.GOOS, dialCfg) {
+			if !dialCfg.DisablePathMTUDiscovery || dialCfg.InitialPacketSize != hy2QuicInitialPacketSize || hy2ReceiveWindowsNeedNormalize(runtime.GOOS, dialCfg) {
 				cloned := dialCfg.Clone()
 				cloned.InitialPacketSize = hy2QuicInitialPacketSize
 				cloned.DisablePathMTUDiscovery = true
@@ -599,7 +691,7 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
 			return pc, qc, err
 		}),
 		SetBBRCongestion: func(quicConn *quic.Conn) {
-			common.SetCongestionController(quicConn, "bbr", option.CWND, option.BBRProfile)
+			common.SetCongestionController(quicConn, "bbr", normalizeHY2InitialCWND(runtime.GOOS, option.CWND), option.BBRProfile)
 		},
 		HandshakeTimeout: normalizeHY2HandshakeTimeout(option.HandshakeTimeout),
 	}

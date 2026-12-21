@@ -355,3 +355,13 @@ func (p *chainedTestProbeLeaf) ProxyInfo() C.ProxyInfo {
 	info.DialerProxy = p.via
 	return info
 }
+
+func TestDefaultInterCandidatePauseCadence80To200ms(t *testing.T) {
+	eng := New(func(string) (C.Proxy, bool) { return nil, false }, func() bool { return true })
+	for range 200 {
+		d := eng.pause()
+		if d < 80*time.Millisecond || d >= 200*time.Millisecond {
+			t.Fatalf("default recoveryprobe inter-candidate pause %v outside [80ms, 200ms)", d)
+		}
+	}
+}

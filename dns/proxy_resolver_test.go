@@ -360,3 +360,90 @@ func TestDialerEvictsProxyHostOnConnectFailureButNotCancelOrDirect(t *testing.T)
 	require.NoError(t, err)
 	require.EqualValues(t, 4, client.queries.Load())
 }
+
+func TestDNSProactive10sPrefetchPreservesShortTTLCacheHitsAndPostExpiryStrictness(t *testing.T) {
+	// 1) Short-TTL records (ttl <= 20s, e.g. 5s or 10s) must NOT trigger background prefetch
+	//    on cache hit within their lifetime.
+	shortClient := &mutableDNSClient{
+		ipv4: net.IPv4(198, 51, 100, 50),
+		ttl:  10,
+	}
+	shortRes := &Resolver{
+		serveStale: true,
+		main:       []dnsClient{shortClient},
+		cache:      Config{CacheAlgorithm: "lru"}.newCache(),
+	}
+	now := time.Now().Truncate(time.Second)
+	var clockMu sync.Mutex
+	clockNow := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	advanceClock := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
+	shortRes.nowFn = clockNow
+
+	ips, err := shortRes.LookupIPv4(t.Context(), "short-ttl.example")
+	require.NoError(t, err)
+	require.Equal(t, []netip.Addr{netip.MustParseAddr("198.51.100.50")}, ips)
+	require.EqualValues(t, 1, shortClient.queries.Load())
+
+	advanceClock(6 * time.Second) // remaining = 4s (<= 10s), but origTTL == 10 <= 20 -> 0 prefetch!
+	ips, err = shortRes.LookupIPv4(t.Context(), "short-ttl.example")
+	require.NoError(t, err)
+	require.Equal(t, []netip.Addr{netip.MustParseAddr("198.51.100.50")}, ips)
+	time.Sleep(30 * time.Millisecond)
+	require.EqualValues(t, 1, shortClient.queries.Load(), "short-TTL cache hit must not trigger background upstream queries")
+
+	// 2) Normal-TTL records (ttl = 60s > 20s) do NOT prefetch at remaining = 30s,
+	//    DO prefetch singleflight in background at remaining <= 10s while returning
+	//    the valid cached answer immediately, and ProxyResolver keeps serveStale=false after expiry.
+	longClient := &mutableDNSClient{
+		ipv4: net.IPv4(203, 0, 113, 1),
+		ttl:  60,
+	}
+	proxyRes := &Resolver{
+		serveStale: false,
+		main:       []dnsClient{longClient},
+		cache:      Config{CacheAlgorithm: "lru"}.newCache(),
+		nowFn:      clockNow,
+	}
+
+	ips, err = proxyRes.LookupIPv4(t.Context(), "prefetch.example")
+	require.NoError(t, err)
+	require.Equal(t, []netip.Addr{netip.MustParseAddr("203.0.113.1")}, ips)
+	require.EqualValues(t, 1, longClient.queries.Load())
+
+	// Rotate upstream IP while 30s remain: cache hit returns 203.0.113.1 with zero upstream traffic.
+	longClient.mu.Lock()
+	longClient.ipv4 = net.IPv4(203, 0, 113, 2)
+	longClient.mu.Unlock()
+	advanceClock(30 * time.Second)
+	ips, err = proxyRes.LookupIPv4(t.Context(), "prefetch.example")
+	require.NoError(t, err)
+	require.Equal(t, []netip.Addr{netip.MustParseAddr("203.0.113.1")}, ips)
+	time.Sleep(25 * time.Millisecond)
+	require.EqualValues(t, 1, longClient.queries.Load())
+
+	// Advance into final 10s window (remaining = 8s): returns cached 203.0.113.1 immediately
+	// AND refreshes cache to 203.0.113.2 in background before TTL expires!
+	advanceClock(22 * time.Second)
+	ips, err = proxyRes.LookupIPv4(t.Context(), "prefetch.example")
+	require.NoError(t, err)
+	require.Equal(t, []netip.Addr{netip.MustParseAddr("203.0.113.1")}, ips)
+
+	require.Eventually(t, func() bool {
+		return longClient.queries.Load() == 2
+	}, time.Second, 10*time.Millisecond)
+
+	// Subsequent lookup (even 15s later, past original 60s expiry) hits the refreshed 203.0.113.2 with 0 cold-miss stall!
+	advanceClock(15 * time.Second)
+	ips, err = proxyRes.LookupIPv4(t.Context(), "prefetch.example")
+	require.NoError(t, err)
+	require.Equal(t, []netip.Addr{netip.MustParseAddr("203.0.113.2")}, ips)
+	require.EqualValues(t, 2, longClient.queries.Load())
+}

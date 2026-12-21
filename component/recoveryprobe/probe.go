@@ -94,7 +94,7 @@ func New(lookup func(string) (C.Proxy, bool), ready func() bool) *Engine {
 		target:         C.DefaultTestURL,
 		probeTimeout:   5 * time.Second,
 		episodeTimeout: 50 * time.Second,
-		pause:          func() time.Duration { return time.Duration(400+rand.IntN(800)) * time.Millisecond },
+		pause:          func() time.Duration { return time.Duration(80+rand.IntN(120)) * time.Millisecond },
 	}
 }
 

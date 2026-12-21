@@ -138,6 +138,7 @@ func applyConfig(cfg *config.Config, force, requireTun bool) error {
 	updateUpdater(cfg)
 
 	resolver.ResetConnection()
+	go tunnel.PreWarmActiveOutbounds()
 	return nil
 }
 
@@ -578,6 +579,7 @@ func updateIPTables(cfg *config.Config) {
 }
 
 func Shutdown() {
+	tunnel.CancelPreWarm()
 	listener.Cleanup()
 	// YueLink: stop the embedded DNS server alongside the proxy listeners.
 	// Upstream relies on os.Exit to release :53/:1053; c-archive callers

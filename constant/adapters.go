@@ -158,6 +158,13 @@ type TransportResetter interface {
 	ResetTransport()
 }
 
+// TransportPrewarmer is implemented by outbound adapters or wrappers that can
+// proactively establish reusable multiplexed sessions (such as QUIC connections)
+// or prime proxy-server DNS entries before user traffic arrives.
+type TransportPrewarmer interface {
+	PreWarmTransport(ctx context.Context) error
+}
+
 type DelayHistory struct {
 	Time  time.Time `json:"time"`
 	Delay uint16    `json:"delay"`

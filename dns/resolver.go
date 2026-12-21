@@ -36,7 +36,11 @@ type dnsCache interface {
 	Clear()
 }
 
-const proxyHostEvictCooldown = 3 * time.Second
+const (
+	proxyHostEvictCooldown    = 3 * time.Second
+	dnsPrefetchWindow         = 10 * time.Second
+	dnsPrefetchMinOriginalTTL = uint32(20)
+)
 
 type result struct {
 	Msg   *D.Msg
@@ -175,10 +179,11 @@ func (r *Resolver) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.Msg, e
 	continueFetch := false
 	defer func() {
 		if continueFetch || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			queryCopy := m.Copy()
 			go func() {
 				ctx, cancel := context.WithTimeout(context.Background(), resolver.DefaultDNSTimeout)
 				defer cancel()
-				_, _ = r.exchangeWithoutCache(ctx, m) // ignore result, just for putMsgToCache
+				_, _ = r.exchangeWithoutCache(ctx, queryCopy) // ignore result, just for putMsgToCache
 			}()
 		}
 	}()
@@ -211,6 +216,10 @@ func (r *Resolver) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.Msg, e
 			remaining := expireTime.Sub(now)
 			if remaining < 0 {
 				remaining = 0
+			}
+			if msg.Rcode == D.RcodeSuccess && remaining <= dnsPrefetchWindow &&
+				minimalTTL(lo.Concat(msg.Answer, msg.Ns, msg.Extra)) > dnsPrefetchMinOriginalTTL {
+				continueFetch = true
 			}
 			updateMsgTTL(msg, uint32(remaining.Seconds()))
 		}

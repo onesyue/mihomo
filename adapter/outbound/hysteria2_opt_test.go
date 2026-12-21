@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/metacubex/mihomo/component/resolver"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/log"
 
@@ -28,6 +29,7 @@ import (
 	M "github.com/metacubex/sing/common/metadata"
 	snet "github.com/metacubex/sing/common/network"
 	"github.com/metacubex/tls"
+	D "github.com/miekg/dns"
 	"github.com/stretchr/testify/require"
 )
 
@@ -814,4 +816,244 @@ func BenchmarkSalamanderPacketConn1452(b *testing.B) {
 			b.Fatal(err)
 		}
 	}
+}
+
+func TestHY2DesktopAndroidReceiveWindowsAndInitialCWND(t *testing.T) {
+	for _, goos := range []string{"darwin", "linux", "windows", "android"} {
+		// 1) Zero windows default to full 16/32 MiB instead of sing-quic's 8/20 MiB.
+		zeroCfg := &quic.Config{}
+		require.True(t, hy2ReceiveWindowsNeedNormalize(goos, zeroCfg))
+		clampHY2ReceiveWindowsForGOOS(goos, zeroCfg)
+		require.False(t, hy2ReceiveWindowsNeedNormalize(goos, zeroCfg))
+		require.Equal(t, uint64(16<<20), zeroCfg.InitialStreamReceiveWindow)
+		require.Equal(t, uint64(16<<20), zeroCfg.MaxStreamReceiveWindow)
+		require.Equal(t, uint64(32<<20), zeroCfg.InitialConnectionReceiveWindow)
+		require.Equal(t, uint64(32<<20), zeroCfg.MaxConnectionReceiveWindow)
+
+		// 2) Subscription specifying only Max (e.g., 40/80 MiB) gets Initial = 16/32 MiB.
+		subCfg := &quic.Config{
+			MaxStreamReceiveWindow:     40 << 20,
+			MaxConnectionReceiveWindow: 80 << 20,
+		}
+		clampHY2ReceiveWindowsForGOOS(goos, subCfg)
+		require.Equal(t, uint64(16<<20), subCfg.InitialStreamReceiveWindow)
+		require.Equal(t, uint64(40<<20), subCfg.MaxStreamReceiveWindow)
+		require.Equal(t, uint64(32<<20), subCfg.InitialConnectionReceiveWindow)
+		require.Equal(t, uint64(80<<20), subCfg.MaxConnectionReceiveWindow)
+
+		// 3) Explicit small Max (< 16/32 MiB) clamps Initial <= Max.
+		smallCfg := &quic.Config{
+			InitialStreamReceiveWindow:     24 << 20,
+			MaxStreamReceiveWindow:         4 << 20,
+			InitialConnectionReceiveWindow: 48 << 20,
+			MaxConnectionReceiveWindow:     8 << 20,
+		}
+		clampHY2ReceiveWindowsForGOOS(goos, smallCfg)
+		require.Equal(t, uint64(4<<20), smallCfg.InitialStreamReceiveWindow)
+		require.Equal(t, uint64(4<<20), smallCfg.MaxStreamReceiveWindow)
+		require.Equal(t, uint64(8<<20), smallCfg.InitialConnectionReceiveWindow)
+		require.Equal(t, uint64(8<<20), smallCfg.MaxConnectionReceiveWindow)
+
+		require.Equal(t, 64, normalizeHY2InitialCWND(goos, 0))
+		require.Equal(t, 64, normalizeHY2InitialCWND(goos, -1))
+		require.Equal(t, 96, normalizeHY2InitialCWND(goos, 96))
+	}
+
+	require.Equal(t, 48, normalizeHY2InitialCWND("ios", 0))
+	require.Equal(t, 48, normalizeHY2InitialCWND("ios", -4))
+	require.Equal(t, 40, normalizeHY2InitialCWND("ios", 40))
+
+	if runtime.GOOS != "ios" {
+		out, err := NewHysteria2(Hysteria2Option{
+			Name:           "hy2-desktop-windows",
+			Server:         "127.0.0.1",
+			Port:           443,
+			Password:       "secret",
+			SkipCertVerify: true,
+			SNI:            "localhost",
+		})
+		require.NoError(t, err)
+		defer out.Close()
+		require.Equal(t, uint16(1350), out.quicConfig.InitialPacketSize)
+		require.True(t, out.quicConfig.DisablePathMTUDiscovery)
+		require.Equal(t, uint64(16<<20), out.quicConfig.InitialStreamReceiveWindow)
+		require.Equal(t, uint64(16<<20), out.quicConfig.MaxStreamReceiveWindow)
+		require.Equal(t, uint64(32<<20), out.quicConfig.InitialConnectionReceiveWindow)
+		require.Equal(t, uint64(32<<20), out.quicConfig.MaxConnectionReceiveWindow)
+	}
+}
+
+func TestHY2PreWarmTransportEstablishesReusableSessionFastPathAndSafeFailure(t *testing.T) {
+	// Nil / uninitialized safety.
+	var nilHY2 *Hysteria2
+	require.NoError(t, nilHY2.PreWarmTransport(context.Background()))
+	require.NoError(t, (&Hysteria2{}).PreWarmTransport(context.Background()))
+
+	echoLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer echoLn.Close()
+	var acceptedTCP atomic.Int32
+	go func() {
+		for {
+			c, aerr := echoLn.Accept()
+			if aerr != nil {
+				return
+			}
+			acceptedTCP.Add(1)
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.Copy(conn, conn)
+			}(c)
+		}
+	}()
+	echoAddr := netip.MustParseAddrPort(echoLn.Addr().String())
+
+	cert := generateSelfSignedTLS(t)
+	srvUDP, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	require.NoError(t, err)
+	defer srvUDP.Close()
+
+	svc, err := hysteria2.NewService[string](hysteria2.ServiceOptions{
+		Context:   context.Background(),
+		Logger:    log.SingLogger,
+		TLSConfig: &tls.Config{Certificates: []tls.Certificate{cert}},
+		QUICConfig: &quic.Config{
+			InitialPacketSize:       1350,
+			DisablePathMTUDiscovery: true,
+			MaxIdleTimeout:          30 * time.Second,
+		},
+		UDPTimeout: 30 * time.Second,
+		Handler:    localEchoHY2Handler{},
+		UdpMTU:     defaultHY2UDPMTU,
+	})
+	require.NoError(t, err)
+	svc.UpdateUsers([]string{"u1"}, []string{"pass-secret"})
+	require.NoError(t, svc.Start(srvUDP))
+	defer svc.Close()
+
+	srvAP := srvUDP.LocalAddr().(*net.UDPAddr).AddrPort()
+	out, err := NewHysteria2(Hysteria2Option{
+		Name:           "hy2-prewarm-live",
+		Server:         srvAP.Addr().String(),
+		Port:           int(srvAP.Port()),
+		Password:       "pass-secret",
+		SkipCertVerify: true,
+		SNI:            "localhost",
+	})
+	require.NoError(t, err)
+	defer out.Close()
+
+	wrapped := NewAutoCloseProxyAdapter(out)
+	require.True(t, wrapped.(interface{ SupportsTransportPreWarm() bool }).SupportsTransportPreWarm())
+
+	// 1) PreWarmTransport establishes the QUIC 1-RTT + /auth session with zero destination streams.
+	require.Nil(t, out.activeQuicConn.Load())
+	require.NoError(t, wrapped.(C.TransportPrewarmer).PreWarmTransport(context.Background()))
+	qcWarm := out.activeQuicConn.Load()
+	require.NotNil(t, qcWarm)
+	require.NoError(t, qcWarm.Context().Err())
+	require.Zero(t, acceptedTCP.Load(), "PreWarmTransport must open zero remote proxy streams")
+
+	// 2) Fast-path no-op when activeQuicConn is alive: works even with an already-expired context!
+	expiredCtx, cancelExpired := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	cancelExpired()
+	require.NoError(t, out.PreWarmTransport(expiredCtx), "alive activeQuicConn must hit 0ns fast-path before context check")
+	require.Same(t, qcWarm, out.activeQuicConn.Load())
+
+	// 3) First user DialContext reuses the exact pre-warmed QUIC session with zero handshake wait.
+	meta := &C.Metadata{NetWork: C.TCP, DstIP: echoAddr.Addr(), DstPort: echoAddr.Port()}
+	conn, err := out.DialContext(context.Background(), meta)
+	require.NoError(t, err)
+	_, err = conn.Write([]byte("instant"))
+	require.NoError(t, err)
+	var reply [7]byte
+	_, err = io.ReadFull(conn, reply[:])
+	require.NoError(t, err)
+	require.Equal(t, "instant", string(reply[:]))
+	_ = conn.Close()
+	require.Same(t, qcWarm, out.activeQuicConn.Load())
+
+	// 4) Unreachable / silent server fails safely within caller context budget without panicking.
+	silentUDP, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	require.NoError(t, err)
+	defer silentUDP.Close()
+	silentAP := silentUDP.LocalAddr().(*net.UDPAddr).AddrPort()
+
+	deadOut, err := NewHysteria2(Hysteria2Option{
+		Name:           "hy2-prewarm-dead",
+		Server:         silentAP.Addr().String(),
+		Port:           int(silentAP.Port()),
+		Password:       "secret",
+		SkipCertVerify: true,
+		SNI:            "localhost",
+	})
+	require.NoError(t, err)
+	defer deadOut.Close()
+
+	shortCtx, shortCancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+	defer shortCancel()
+	require.Error(t, deadOut.PreWarmTransport(shortCtx))
+	deadOut.ResetTransport()
+	require.NoError(t, deadOut.Close())
+}
+
+type stubPreWarmResolver struct {
+	lookups atomic.Int32
+}
+
+func (s *stubPreWarmResolver) LookupIP(_ context.Context, _ string) ([]netip.Addr, error) {
+	s.lookups.Add(1)
+	return []netip.Addr{netip.MustParseAddr("198.51.100.42")}, nil
+}
+
+func (s *stubPreWarmResolver) LookupIPv4(_ context.Context, _ string) ([]netip.Addr, error) {
+	s.lookups.Add(1)
+	return []netip.Addr{netip.MustParseAddr("198.51.100.42")}, nil
+}
+
+func (s *stubPreWarmResolver) LookupIPv6(_ context.Context, _ string) ([]netip.Addr, error) {
+	return nil, resolver.ErrIPv6Disabled
+}
+
+func (s *stubPreWarmResolver) ResolveECH(context.Context, string) ([]byte, error) { return nil, nil }
+func (s *stubPreWarmResolver) ExchangeContext(context.Context, *D.Msg) (*D.Msg, error) {
+	return nil, nil
+}
+func (s *stubPreWarmResolver) Invalid() bool    { return true }
+func (s *stubPreWarmResolver) ClearCache()      {}
+func (s *stubPreWarmResolver) ResetConnection() {}
+
+func TestVlessPreWarmTransportPrimesProxyServerDNSWithoutSocketDial(t *testing.T) {
+	oldProxyResolver := resolver.ProxyServerHostResolver
+	oldHosts := resolver.DefaultHosts
+	stubRes := &stubPreWarmResolver{}
+	resolver.ProxyServerHostResolver = stubRes
+	t.Cleanup(func() {
+		resolver.ProxyServerHostResolver = oldProxyResolver
+		resolver.DefaultHosts = oldHosts
+	})
+
+	// Domain-based VLESS primes ProxyServerHostResolver without dialing TCP (port 1 is closed).
+	domainVless, err := NewVless(VlessOption{
+		Name:   "vless-domain",
+		Server: "node.prewarm.example",
+		Port:   1,
+		UUID:   "00000000-0000-4000-8000-000000000001",
+	})
+	require.NoError(t, err)
+	defer domainVless.Close()
+	require.NoError(t, domainVless.PreWarmTransport(context.Background()))
+	require.Equal(t, int32(1), stubRes.lookups.Load())
+
+	// IP-literal VLESS skips DNS lookup completely.
+	ipVless, err := NewVless(VlessOption{
+		Name:   "vless-ip",
+		Server: "198.51.100.42",
+		Port:   1,
+		UUID:   "00000000-0000-4000-8000-000000000001",
+	})
+	require.NoError(t, err)
+	defer ipVless.Close()
+	require.NoError(t, ipVless.PreWarmTransport(context.Background()))
+	require.Equal(t, int32(1), stubRes.lookups.Load())
 }

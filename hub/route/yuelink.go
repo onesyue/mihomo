@@ -53,5 +53,8 @@ func postYueLinkNetworkChanged(w http.ResponseWriter, r *http.Request) {
 	tunnel.ResetOutboundTransports()
 	resolver.ClearCache()
 	resolver.ResetConnection()
+	if isYueLinkRecoveryReady() {
+		go tunnel.PreWarmActiveOutbounds()
+	}
 	render.NoContent(w, r)
 }

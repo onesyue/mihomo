@@ -70,3 +70,59 @@ func TestReachHookIsNoOpWithoutObserver(t *testing.T) {
 	// Must not panic or allocate an observer.
 	reachhook.Observe(reachhook.PhaseTCP, netip.MustParseAddrPort("203.0.113.1:443"), time.Millisecond, nil)
 }
+
+func TestDualStackHappyEyeballs150msTimerPreAndPostExpiryFallback(t *testing.T) {
+	if dualStackFallbackTimeout != 150*time.Millisecond {
+		t.Fatalf("dualStackFallbackTimeout = %v, want 150ms", dualStackFallbackTimeout)
+	}
+	ips := []netip.Addr{
+		netip.MustParseAddr("198.51.100.1"),
+		netip.MustParseAddr("2001:db8::1"),
+	}
+
+	// Case 1: Primary (IPv6) hangs until ctx closes; fallback (IPv4) connects at 30ms -> returns around ~150ms.
+	ctx1, cancel1 := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel1()
+	start1 := time.Now()
+	c1, err := dualStackDialContext(ctx1, func(ctx context.Context, _ string, addrs []netip.Addr, _ string, _ option) (net.Conn, error) {
+		if addrs[0].Is6() {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		time.Sleep(30 * time.Millisecond)
+		a, b := net.Pipe()
+		_ = b.Close()
+		return a, nil
+	}, "tcp", ips, "443", option{prefer: 6})
+	elapsed1 := time.Since(start1)
+	if err != nil {
+		t.Fatalf("pre-150ms fallback failed: %v", err)
+	}
+	_ = c1.Close()
+	if elapsed1 < 130*time.Millisecond || elapsed1 >= 280*time.Millisecond {
+		t.Fatalf("expected ~150ms fallback (well under legacy 300ms), got %v", elapsed1)
+	}
+
+	// Case 2: Timer fires at 150ms BEFORE fallback finishes at 190ms while primary hangs -> returns at ~190ms!
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel2()
+	start2 := time.Now()
+	c2, err := dualStackDialContext(ctx2, func(ctx context.Context, _ string, addrs []netip.Addr, _ string, _ option) (net.Conn, error) {
+		if addrs[0].Is6() {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		time.Sleep(190 * time.Millisecond)
+		a, b := net.Pipe()
+		_ = b.Close()
+		return a, nil
+	}, "tcp", ips, "443", option{prefer: 6})
+	elapsed2 := time.Since(start2)
+	if err != nil {
+		t.Fatalf("post-150ms fallback failed: %v", err)
+	}
+	_ = c2.Close()
+	if elapsed2 < 180*time.Millisecond || elapsed2 >= 350*time.Millisecond {
+		t.Fatalf("post-timer fallback must return as soon as fallback connects (~190ms), got %v", elapsed2)
+	}
+}

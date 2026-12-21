@@ -130,3 +130,152 @@ func TestResetOutboundTransportsWalksProxiesAndProvidersOnce(t *testing.T) {
 	require.Equal(t, int32(1), providerOnlyResets.Load())
 	require.Equal(t, int32(1), nonCompResets.Load())
 }
+
+type preWarmStubLeaf struct {
+	stubProxyAdapter
+	prewarms atomic.Int32
+	blockCh  <-chan struct{}
+}
+
+func (a *preWarmStubLeaf) PreWarmTransport(ctx context.Context) error {
+	a.prewarms.Add(1)
+	if a.blockCh != nil {
+		select {
+		case <-a.blockCh:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return nil
+}
+
+type preWarmStubGroup struct {
+	stubProxyAdapter
+	groupType C.AdapterType
+	selected  C.Proxy
+}
+
+func (g *preWarmStubGroup) Type() C.AdapterType              { return g.groupType }
+func (g *preWarmStubGroup) Unwrap(*C.Metadata, bool) C.Proxy { return g.selected }
+
+type preWarmStubRule struct {
+	tp      C.RuleType
+	adapter string
+}
+
+func (r preWarmStubRule) RuleType() C.RuleType                                { return r.tp }
+func (r preWarmStubRule) Match(*C.Metadata, C.RuleMatchHelper) (bool, string) { return true, r.adapter }
+func (r preWarmStubRule) Adapter() string                                     { return r.adapter }
+func (r preWarmStubRule) Payload() string                                     { return "" }
+func (r preWarmStubRule) ProviderNames() []string                             { return nil }
+
+func TestPreWarmActiveOutboundsAndPreWarmProxyLifecycle(t *testing.T) {
+	configMux.RLock()
+	origProxies := proxies
+	origProviders := providers
+	origRules := rules
+	origMode := mode
+	configMux.RUnlock()
+	origStatus := Status()
+	t.Cleanup(func() {
+		CancelPreWarm()
+		preWarmWG.Wait()
+		UpdateProxies(origProxies, origProviders)
+		UpdateRules(origRules, nil, nil)
+		SetMode(origMode)
+		switch origStatus {
+		case Running:
+			OnRunning()
+		case Inner:
+			OnInnerLoading()
+		default:
+			OnSuspend()
+		}
+	})
+
+	var resets atomic.Int32
+	leaf1 := &preWarmStubLeaf{stubProxyAdapter: stubProxyAdapter{name: "hy2-1", resets: &resets}}
+	leaf2 := &preWarmStubLeaf{stubProxyAdapter: stubProxyAdapter{name: "hy2-2", resets: &resets}}
+	leaf3 := &preWarmStubLeaf{stubProxyAdapter: stubProxyAdapter{name: "hy2-3", resets: &resets}}
+	leaf4 := &preWarmStubLeaf{stubProxyAdapter: stubProxyAdapter{name: "hy2-4", resets: &resets}}
+
+	p1 := &stubProxyWrapper{ProxyAdapter: leaf1}
+	p2 := &stubProxyWrapper{ProxyAdapter: leaf2}
+	p3 := &stubProxyWrapper{ProxyAdapter: leaf3}
+	p4 := &stubProxyWrapper{ProxyAdapter: leaf4}
+
+	gMatch := &stubProxyWrapper{ProxyAdapter: &preWarmStubGroup{stubProxyAdapter: stubProxyAdapter{name: "PROXY"}, groupType: C.Selector, selected: p1}}
+	gAI := &stubProxyWrapper{ProxyAdapter: &preWarmStubGroup{stubProxyAdapter: stubProxyAdapter{name: "AI"}, groupType: C.Selector, selected: p2}}
+	gDup := &stubProxyWrapper{ProxyAdapter: &preWarmStubGroup{stubProxyAdapter: stubProxyAdapter{name: "DUP"}, groupType: C.URLTest, selected: p1}}
+	gMedia := &stubProxyWrapper{ProxyAdapter: &preWarmStubGroup{stubProxyAdapter: stubProxyAdapter{name: "MEDIA"}, groupType: C.Fallback, selected: p3}}
+	gExtra := &stubProxyWrapper{ProxyAdapter: &preWarmStubGroup{stubProxyAdapter: stubProxyAdapter{name: "EXTRA"}, groupType: C.Selector, selected: p4}}
+	gGlobal := &stubProxyWrapper{ProxyAdapter: &preWarmStubGroup{stubProxyAdapter: stubProxyAdapter{name: "GLOBAL"}, groupType: C.Selector, selected: p4}}
+
+	UpdateProxies(map[string]C.Proxy{
+		"hy2-1":  p1,
+		"hy2-2":  p2,
+		"hy2-3":  p3,
+		"hy2-4":  p4,
+		"PROXY":  gMatch,
+		"AI":     gAI,
+		"DUP":    gDup,
+		"MEDIA":  gMedia,
+		"EXTRA":  gExtra,
+		"GLOBAL": gGlobal,
+	}, nil)
+	UpdateRules([]C.Rule{
+		preWarmStubRule{tp: C.DomainSuffix, adapter: "AI"},
+		preWarmStubRule{tp: C.DomainSuffix, adapter: "DUP"},
+		preWarmStubRule{tp: C.DomainSuffix, adapter: "MEDIA"},
+		preWarmStubRule{tp: C.DomainSuffix, adapter: "EXTRA"},
+		preWarmStubRule{tp: C.MATCH, adapter: "PROXY"},
+	}, nil, nil)
+
+	// 1) While Suspend, PreWarmActiveOutbounds and PreWarmProxy are strict no-ops.
+	OnSuspend()
+	SetMode(Rule)
+	PreWarmActiveOutbounds()
+	PreWarmProxy(gMatch)
+	preWarmWG.Wait()
+	require.Zero(t, leaf1.prewarms.Load())
+
+	// 2) In Running + Rule mode, MATCH target (leaf1) + top 2 unique rule groups (leaf2, leaf3)
+	//    are pre-warmed (max 3 unique active leaves; leaf4 is capped out, DUP is deduplicated).
+	OnRunning()
+	PreWarmActiveOutbounds()
+	// Immediate burst repeat within 200ms is coalesced.
+	PreWarmActiveOutbounds()
+	preWarmWG.Wait()
+	require.Equal(t, int32(1), leaf1.prewarms.Load())
+	require.Equal(t, int32(1), leaf2.prewarms.Load())
+	require.Equal(t, int32(1), leaf3.prewarms.Load())
+	require.Zero(t, leaf4.prewarms.Load())
+
+	// 3) Direct mode pre-warms nothing; PreWarmProxy warms explicit selection immediately.
+	lastActivePreWarmUnixNano.Store(0)
+	SetMode(Direct)
+	PreWarmActiveOutbounds()
+	preWarmWG.Wait()
+	require.Zero(t, leaf4.prewarms.Load())
+
+	SetMode(Global)
+	lastActivePreWarmUnixNano.Store(0)
+	PreWarmActiveOutbounds()
+	preWarmWG.Wait()
+	require.Equal(t, int32(1), leaf4.prewarms.Load())
+
+	PreWarmProxy(gExtra)
+	preWarmWG.Wait()
+	require.Equal(t, int32(2), leaf4.prewarms.Load())
+
+	// 4) OnSuspend cancels in-flight pre-warm tasks immediately.
+	block := make(chan struct{})
+	slowLeaf := &preWarmStubLeaf{
+		stubProxyAdapter: stubProxyAdapter{name: "hy2-slow", resets: &resets},
+		blockCh:          block,
+	}
+	PreWarmProxy(&stubProxyWrapper{ProxyAdapter: slowLeaf})
+	OnSuspend()
+	preWarmWG.Wait()
+	close(block)
+}

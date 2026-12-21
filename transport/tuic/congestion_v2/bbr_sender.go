@@ -143,6 +143,8 @@ func configForProfile(profile Profile) profileConfig {
 			congestionWindowGainConstant: 2.0,
 			numStartupRtts:               roundTripsWithoutGrowthBeforeExitingStartup,
 			bytesLostMultiplier:          2,
+			enableAckAggregationStartup:  true,
+			expireAckAggregationStartup:  true,
 		}
 	}
 }

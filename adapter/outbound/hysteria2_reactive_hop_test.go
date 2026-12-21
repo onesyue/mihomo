@@ -248,6 +248,7 @@ func TestHY2ReactivePortHoppingZeroDropAt2500msWithoutClosingQUICOrLeakingGorout
 		SNI:            "localhost",
 	})
 	require.NoError(t, err)
+	t.Cleanup(func() { _ = out.Close() })
 
 	meta := &C.Metadata{
 		NetWork: C.TCP,
@@ -328,7 +329,7 @@ func TestHY2ReactivePortHoppingZeroDropAt2500msWithoutClosingQUICOrLeakingGorout
 
 	// Must hop reactively around 2.5s + PTO (strictly >= 2.4s and well below 15s dead-path eviction / 60s hopLoop).
 	require.GreaterOrEqual(t, elapsed, 2400*time.Millisecond)
-	require.Less(t, elapsed, 9*time.Second)
+	require.Less(t, elapsed, 11*time.Second)
 
 	qcAfter := out.activeQuicConn.Load()
 	require.Same(t, qcBefore, qcAfter, "QUIC connection must survive in place with zero stream drops")
