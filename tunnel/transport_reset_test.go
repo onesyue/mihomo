@@ -2,23 +2,33 @@ package tunnel
 
 import (
 	"context"
+	"net/netip"
+	"sync"
 	"sync/atomic"
 	"testing"
 
 	"github.com/metacubex/mihomo/common/utils"
+	"github.com/metacubex/mihomo/component/resolver"
 	C "github.com/metacubex/mihomo/constant"
 	P "github.com/metacubex/mihomo/constant/provider"
+	D "github.com/miekg/dns"
 	"github.com/stretchr/testify/require"
 )
 
 type stubProxyAdapter struct {
 	name   string
+	addr   string
 	resets *atomic.Int32
 }
 
-func (a *stubProxyAdapter) Name() string                 { return a.name }
-func (a *stubProxyAdapter) Type() C.AdapterType          { return C.Hysteria2 }
-func (a *stubProxyAdapter) Addr() string                 { return "127.0.0.1:443" }
+func (a *stubProxyAdapter) Name() string        { return a.name }
+func (a *stubProxyAdapter) Type() C.AdapterType { return C.Hysteria2 }
+func (a *stubProxyAdapter) Addr() string {
+	if a.addr != "" {
+		return a.addr
+	}
+	return "127.0.0.1:443"
+}
 func (a *stubProxyAdapter) SupportUDP() bool             { return true }
 func (a *stubProxyAdapter) ProxyInfo() C.ProxyInfo       { return C.ProxyInfo{} }
 func (a *stubProxyAdapter) MarshalJSON() ([]byte, error) { return []byte(`{}`), nil }
@@ -169,6 +179,42 @@ func (r preWarmStubRule) Adapter() string                                     { 
 func (r preWarmStubRule) Payload() string                                     { return "" }
 func (r preWarmStubRule) ProviderNames() []string                             { return nil }
 
+type recordingTunnelResolver struct {
+	mu          sync.Mutex
+	hosts       []string
+	clearCaches atomic.Int32
+	resetConns  atomic.Int32
+}
+
+func (r *recordingTunnelResolver) LookupIP(_ context.Context, host string) ([]netip.Addr, error) {
+	r.mu.Lock()
+	r.hosts = append(r.hosts, host)
+	r.mu.Unlock()
+	return []netip.Addr{netip.MustParseAddr("198.51.100.10")}, nil
+}
+
+func (r *recordingTunnelResolver) LookupIPv4(ctx context.Context, host string) ([]netip.Addr, error) {
+	return r.LookupIP(ctx, host)
+}
+
+func (r *recordingTunnelResolver) LookupIPv6(context.Context, string) ([]netip.Addr, error) {
+	return nil, resolver.ErrIPv6Disabled
+}
+
+func (r *recordingTunnelResolver) ResolveECH(context.Context, string) ([]byte, error) { return nil, nil }
+func (r *recordingTunnelResolver) ExchangeContext(context.Context, *D.Msg) (*D.Msg, error) {
+	return nil, nil
+}
+func (r *recordingTunnelResolver) Invalid() bool    { return true }
+func (r *recordingTunnelResolver) ClearCache()      { r.clearCaches.Add(1) }
+func (r *recordingTunnelResolver) ResetConnection() { r.resetConns.Add(1) }
+
+func (r *recordingTunnelResolver) Hosts() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.hosts...)
+}
+
 func TestPreWarmActiveOutboundsAndPreWarmProxyLifecycle(t *testing.T) {
 	configMux.RLock()
 	origProxies := proxies
@@ -177,9 +223,15 @@ func TestPreWarmActiveOutboundsAndPreWarmProxyLifecycle(t *testing.T) {
 	origMode := Mode()
 	configMux.RUnlock()
 	origStatus := Status()
+	origProxyResolver := resolver.ProxyServerHostResolver
+	origHosts := resolver.DefaultHosts
+	recRes := &recordingTunnelResolver{}
+	resolver.ProxyServerHostResolver = recRes
 	t.Cleanup(func() {
 		CancelPreWarm()
 		preWarmWG.Wait()
+		resolver.ProxyServerHostResolver = origProxyResolver
+		resolver.DefaultHosts = origHosts
 		UpdateProxies(origProxies, origProviders)
 		UpdateRules(origRules, nil, nil)
 		SetMode(origMode)
@@ -194,10 +246,10 @@ func TestPreWarmActiveOutboundsAndPreWarmProxyLifecycle(t *testing.T) {
 	})
 
 	var resets atomic.Int32
-	leaf1 := &preWarmStubLeaf{stubProxyAdapter: stubProxyAdapter{name: "hy2-1", resets: &resets}}
-	leaf2 := &preWarmStubLeaf{stubProxyAdapter: stubProxyAdapter{name: "hy2-2", resets: &resets}}
-	leaf3 := &preWarmStubLeaf{stubProxyAdapter: stubProxyAdapter{name: "hy2-3", resets: &resets}}
-	leaf4 := &preWarmStubLeaf{stubProxyAdapter: stubProxyAdapter{name: "hy2-4", resets: &resets}}
+	leaf1 := &preWarmStubLeaf{stubProxyAdapter: stubProxyAdapter{name: "hy2-1", addr: "hy2-1.node.example:443", resets: &resets}}
+	leaf2 := &preWarmStubLeaf{stubProxyAdapter: stubProxyAdapter{name: "hy2-2", addr: "hy2-2.node.example:443", resets: &resets}}
+	leaf3 := &preWarmStubLeaf{stubProxyAdapter: stubProxyAdapter{name: "hy2-3", addr: "hy2-3.node.example:443", resets: &resets}}
+	leaf4 := &preWarmStubLeaf{stubProxyAdapter: stubProxyAdapter{name: "hy2-4", addr: "hy2-4.node.example:443", resets: &resets}}
 
 	p1 := &stubProxyWrapper{ProxyAdapter: leaf1}
 	p2 := &stubProxyWrapper{ProxyAdapter: leaf2}
@@ -239,17 +291,20 @@ func TestPreWarmActiveOutboundsAndPreWarmProxyLifecycle(t *testing.T) {
 	preWarmWG.Wait()
 	require.Zero(t, leaf1.prewarms.Load())
 
-	// 2) In Running + Rule mode, MATCH target (leaf1) + top 2 unique rule groups (leaf2, leaf3)
-	//    are pre-warmed (max 3 unique active leaves; leaf4 is capped out, DUP is deduplicated).
+	// 2) In Running + Rule mode, ONLY the 1 primary MATCH target (leaf1) performs full
+	//    PreWarmTransport (QUIC session handshake), while up to 2 unique secondary rule-group
+	//    leaves (leaf2, leaf3) ONLY pre-resolve proxy server hostname DNS without opening idle
+	//    QUIC sessions (leaf4 is capped out, DUP is deduplicated).
 	OnRunning()
 	PreWarmActiveOutbounds()
 	// Immediate burst repeat within 200ms is coalesced.
 	PreWarmActiveOutbounds()
 	preWarmWG.Wait()
-	require.Equal(t, int32(1), leaf1.prewarms.Load())
-	require.Equal(t, int32(1), leaf2.prewarms.Load())
-	require.Equal(t, int32(1), leaf3.prewarms.Load())
+	require.Equal(t, int32(1), leaf1.prewarms.Load(), "primary MATCH leaf must perform full PreWarmTransport")
+	require.Zero(t, leaf2.prewarms.Load(), "secondary rule leaf must NOT open an idle QUIC session")
+	require.Zero(t, leaf3.prewarms.Load(), "secondary rule leaf must NOT open an idle QUIC session")
 	require.Zero(t, leaf4.prewarms.Load())
+	require.ElementsMatch(t, []string{"hy2-2.node.example", "hy2-3.node.example"}, recRes.Hosts())
 
 	// 3) Direct mode pre-warms nothing; PreWarmProxy warms explicit selection immediately.
 	lastActivePreWarmUnixNano.Store(0)
@@ -278,4 +333,44 @@ func TestPreWarmActiveOutboundsAndPreWarmProxyLifecycle(t *testing.T) {
 	OnSuspend()
 	preWarmWG.Wait()
 	close(block)
+}
+
+func TestResetOutboundTransportsAndDNSClearsResolversSynchronously(t *testing.T) {
+	configMux.RLock()
+	origProxies := proxies
+	origProviders := providers
+	configMux.RUnlock()
+	origDefault := resolver.DefaultResolver
+	origProxy := resolver.ProxyServerHostResolver
+	origDirect := resolver.DirectHostResolver
+	origSystem := resolver.SystemResolver
+	t.Cleanup(func() {
+		UpdateProxies(origProxies, origProviders)
+		resolver.DefaultResolver = origDefault
+		resolver.ProxyServerHostResolver = origProxy
+		resolver.DirectHostResolver = origDirect
+		resolver.SystemResolver = origSystem
+	})
+
+	var resets atomic.Int32
+	p1 := &stubProxyWrapper{ProxyAdapter: &stubProxyAdapter{name: "hy2-1", resets: &resets}}
+	UpdateProxies(map[string]C.Proxy{"hy2-1": p1}, nil)
+
+	defRes := &recordingTunnelResolver{}
+	proxyRes := &recordingTunnelResolver{}
+	sysRes := &recordingTunnelResolver{}
+	resolver.DefaultResolver = defRes
+	resolver.ProxyServerHostResolver = proxyRes
+	resolver.DirectHostResolver = defRes // shared reference must only reset once
+	resolver.SystemResolver = sysRes
+
+	ResetOutboundTransportsAndDNS()
+
+	require.Equal(t, int32(1), resets.Load())
+	require.Equal(t, int32(1), defRes.clearCaches.Load())
+	require.Equal(t, int32(1), defRes.resetConns.Load())
+	require.Equal(t, int32(1), proxyRes.clearCaches.Load())
+	require.Equal(t, int32(1), proxyRes.resetConns.Load())
+	require.Equal(t, int32(1), sysRes.clearCaches.Load())
+	require.Equal(t, int32(1), sysRes.resetConns.Load())
 }

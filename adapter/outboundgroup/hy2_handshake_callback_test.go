@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"encoding/pem"
+	"errors"
 	"io"
 	"math/big"
 	"net"
@@ -32,8 +33,15 @@ import (
 
 type groupEchoHY2Handler struct{}
 
-func (groupEchoHY2Handler) NewConnection(_ context.Context, conn net.Conn, _ M.Metadata) error {
+func (groupEchoHY2Handler) NewConnection(_ context.Context, conn net.Conn, meta M.Metadata) error {
 	defer conn.Close()
+	if meta.Destination.Port == 9 {
+		targetErr := errors.New("dial tcp 127.0.0.1:9: connect: connection refused")
+		if hf, ok := conn.(interface{ HandshakeFailure(error) error }); ok {
+			_ = hf.HandshakeFailure(targetErr)
+		}
+		return targetErr
+	}
 	_, err := io.Copy(conn, conn)
 	return err
 }
@@ -287,6 +295,35 @@ func TestHY2HandshakeCallbackFiresOnFirstServerReadRatherThanLocalWrite(t *testi
 			require.Equal(t, "pong", string(okBuf))
 			_ = connOK.Close()
 			require.Zero(t, base.failedTimes.Load(), "real server Read response must trigger onDialSuccess and clear failedTimes")
+
+			// 4) Target-side connection refusals ("remote error: ... connection refused") over a live HY2
+			//    session prove the proxy tunnel is alive and MUST NOT increment failedTimes, trigger
+			//    provider HealthCheck, or quarantine the healthy HY2 node!
+			refusedMeta := &C.Metadata{
+				NetWork: C.TCP,
+				DstIP:   netip.MustParseAddr("127.0.0.1"),
+				DstPort: 9,
+			}
+			for range 4 {
+				connRefused, rerr := dialFn(t.Context(), refusedMeta)
+				require.NoError(t, rerr)
+				_, werr := connRefused.Write([]byte("probe-closed-target-port"))
+				require.NoError(t, werr)
+				var rbuf [16]byte
+				_, readErr := connRefused.Read(rbuf[:])
+				require.Error(t, readErr)
+				require.Contains(t, readErr.Error(), "remote error:")
+				_ = connRefused.Close()
+			}
+			require.Zero(t, base.failedTimes.Load(), "target-side HY2 remote error must not count as proxy failure")
+			pen, quar := base.breaker.stateFor(hy2Proxy, opt.URL, time.Now())
+			require.False(t, pen)
+			require.False(t, quar)
+			select {
+			case <-healthDone:
+				t.Fatalf("%s falsely triggered HealthCheck on target-side HY2 remote error", groupKind)
+			case <-time.After(60 * time.Millisecond):
+			}
 		})
 	}
 }

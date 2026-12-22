@@ -3,7 +3,10 @@ package outboundgroup
 import (
 	"context"
 	"errors"
+	"net"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/metacubex/mihomo/common/callback"
@@ -14,9 +17,10 @@ import (
 )
 
 const (
-	hedgeMinDelay     = 280 * time.Millisecond
-	hedgeMaxDelay     = 600 * time.Millisecond
-	hedgeDefaultDelay = 420 * time.Millisecond
+	hedgeMinDelay      = 1200 * time.Millisecond
+	hedgeMaxDelay      = 2400 * time.Millisecond
+	hedgeDefaultDelay  = 1500 * time.Millisecond
+	hedgeRTTMultiplier = 4
 
 	softBreakerSingleFailPenaltyMS uint32 = 600
 	softBreakerPenaltyTTL                 = 8 * time.Second
@@ -38,7 +42,7 @@ func adaptiveHedgeDelay(rttMS uint16) time.Duration {
 	if rttMS == 0 || rttMS == 0xffff {
 		return hedgeDefaultDelay
 	}
-	d := 2 * time.Duration(rttMS) * time.Millisecond
+	d := hedgeRTTMultiplier * time.Duration(rttMS) * time.Millisecond
 	if d < hedgeMinDelay {
 		return hedgeMinDelay
 	}
@@ -46,6 +50,39 @@ func adaptiveHedgeDelay(rttMS uint16) time.Duration {
 		return hedgeMaxDelay
 	}
 	return d
+}
+
+// isHY2RemoteTargetError reports whether err is an authenticated Hysteria
+// TCPResponse target-dial error ("remote error: <target failure>") delivered by
+// the proxy server over a live QUIC session. Go TLS alert OpErrors
+// ("remote error: tls: ...") are excluded because they represent proxy-tunnel
+// TLS handshake failures rather than target-side refusals.
+func isHY2RemoteTargetError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) && opErr.Op == "remote error" {
+		return false
+	}
+	msg := err.Error()
+	const prefix = "remote error:"
+	idx := strings.Index(msg, prefix)
+	if idx < 0 {
+		return false
+	}
+	rest := strings.TrimSpace(msg[idx+len(prefix):])
+	return !strings.HasPrefix(rest, "tls:")
+}
+
+func isLocalAbortError(callerCtx context.Context, err error) bool {
+	if err == nil {
+		return false
+	}
+	if isHY2RemoteTargetError(err) || errors.Is(err, net.ErrClosed) {
+		return true
+	}
+	return callerCtx != nil && errors.Is(callerCtx.Err(), context.Canceled) && errors.Is(err, context.Canceled)
 }
 
 func supportsSafeDialRetry(proxy C.Proxy) bool {
@@ -112,8 +149,34 @@ type breakerEntry struct {
 }
 
 type passiveCircuitBreaker struct {
-	mu      sync.RWMutex
-	entries map[string]breakerEntry
+	mu             sync.RWMutex
+	entries        map[string]breakerEntry
+	inFlightHedges sync.Map // map[string]*atomic.Bool keyed by primary proxy name
+}
+
+func (b *passiveCircuitBreaker) tryAcquireHedge(primary C.Proxy) bool {
+	if b == nil || primary == nil {
+		return true
+	}
+	name := primary.Name()
+	if name == "" {
+		return true
+	}
+	val, _ := b.inFlightHedges.LoadOrStore(name, &atomic.Bool{})
+	return val.(*atomic.Bool).CompareAndSwap(false, true)
+}
+
+func (b *passiveCircuitBreaker) releaseHedge(primary C.Proxy) {
+	if b == nil || primary == nil {
+		return
+	}
+	name := primary.Name()
+	if name == "" {
+		return
+	}
+	if val, ok := b.inFlightHedges.Load(name); ok {
+		val.(*atomic.Bool).Store(false)
+	}
 }
 
 func (b *passiveCircuitBreaker) recordSuccess(proxy C.Proxy) {
@@ -148,7 +211,7 @@ func (b *passiveCircuitBreaker) recordFailure(proxy C.Proxy, callerCtx context.C
 	if isNonProxyAdapterType(proxyAdapterType(proxy)) {
 		return false
 	}
-	if callerCtx != nil && errors.Is(callerCtx.Err(), context.Canceled) && errors.Is(err, context.Canceled) {
+	if isLocalAbortError(callerCtx, err) {
 		return false
 	}
 
@@ -270,7 +333,7 @@ func (h groupDialHooks) finalizeConn(c C.Conn, chosen C.Proxy) C.Conn {
 	c.AppendToChains(h.groupAdapter)
 	if N.NeedHandshake(c) {
 		return callback.NewHandshakeCallBackConn(c, func(err error) {
-			if err == nil {
+			if err == nil || isHY2RemoteTargetError(err) {
 				h.breaker.recordSuccess(chosen)
 				h.onGroupSucceeded()
 			} else {
@@ -426,10 +489,58 @@ func dialStaggeredHedged(
 		}
 	}
 
-	// Primary exceeded hedgeDelay: launch secondary concurrently while keeping primary racing.
+	// Primary exceeded hedgeDelay: allow at most 1 concurrent exploratory
+	// secondary hedge dial per (group, primary) so parallel browser bursts
+	// never fire N simultaneous multi-destination TLS/QUIC handshakes.
+	if !hooks.breaker.tryAcquireHedge(primary) {
+		select {
+		case r1 := <-resCh:
+			cancel1()
+			if r1.err == nil {
+				return hooks.finalizeConn(r1.conn, primary), nil
+			}
+			if r1.conn != nil {
+				_ = r1.conn.Close()
+			}
+			if hooks.breaker.recordFailure(primary, ctx, r1.err, time.Now()) && hooks.resetSelection != nil {
+				hooks.resetSelection()
+			}
+			if ctx.Err() != nil {
+				hooks.onGroupFailed(proxyAdapterType(primary), r1.err)
+				return nil, r1.err
+			}
+			c2, err2 := secondary.DialContext(ctx, metadata.Clone())
+			if err2 == nil {
+				statistic.RecordGroupFastFailover()
+				return hooks.finalizeConn(c2, secondary), nil
+			}
+			if c2 != nil {
+				_ = c2.Close()
+			}
+			if hooks.breaker.recordFailure(secondary, ctx, err2, time.Now()) && hooks.resetSelection != nil {
+				hooks.resetSelection()
+			}
+			hooks.onGroupFailed(proxyAdapterType(secondary), err2)
+			return nil, err2
+		case <-ctx.Done():
+			cancel1()
+			r1 := <-resCh
+			if r1.conn != nil {
+				_ = r1.conn.Close()
+			}
+			err := r1.err
+			if err == nil {
+				err = ctx.Err()
+			}
+			hooks.onGroupFailed(proxyAdapterType(primary), err)
+			return nil, err
+		}
+	}
+
 	ctx2, cancel2 := context.WithCancel(ctx)
 	meta2 := metadata.Clone()
 	go func() {
+		defer hooks.breaker.releaseHedge(primary)
 		c, err := secondary.DialContext(ctx2, meta2)
 		resCh <- hedgedDialOutcome{idx: 2, proxy: secondary, conn: c, err: err}
 	}()

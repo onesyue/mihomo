@@ -187,10 +187,14 @@ func TestPickDifferentHY2PortAndDeduplication(t *testing.T) {
 }
 
 func TestHY2ReactivePortHoppingZeroDropAt2500msWithoutClosingQUICOrLeakingGoroutines(t *testing.T) {
-	// Assert exact production thresholds remain intact: 1.2s hop, 2.0s cooldown < 15s dead-path eviction.
-	require.Equal(t, 1200*time.Millisecond, hy2ReactiveHopThreshold)
-	require.Equal(t, 2000*time.Millisecond, hy2ReactiveHopCooldown)
+	// Assert exact production thresholds: 2.5s hop floor, 6x SRTT dynamic floor, >=5.0s cooldown < 15s dead-path eviction.
+	require.Equal(t, 2500*time.Millisecond, hy2ReactiveHopThreshold)
+	require.Equal(t, 5000*time.Millisecond, hy2ReactiveHopCooldown)
 	require.Equal(t, 15*time.Second, hy2DeadPathTimeout)
+	require.Equal(t, 2500*time.Millisecond, effectiveHY2ReactiveHopThreshold(hy2ReactiveHopThreshold, 0, hy2DeadPathTimeout))
+	require.Equal(t, 2500*time.Millisecond, effectiveHY2ReactiveHopThreshold(hy2ReactiveHopThreshold, 300*time.Millisecond, hy2DeadPathTimeout))
+	require.Equal(t, 3600*time.Millisecond, effectiveHY2ReactiveHopThreshold(hy2ReactiveHopThreshold, 600*time.Millisecond, hy2DeadPathTimeout))
+	require.Equal(t, 14*time.Second, effectiveHY2ReactiveHopThreshold(hy2ReactiveHopThreshold, 5*time.Second, hy2DeadPathTimeout))
 
 	echoLn, err := net.Listen("tcp4", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -327,8 +331,8 @@ func TestHY2ReactivePortHoppingZeroDropAt2500msWithoutClosingQUICOrLeakingGorout
 	}
 	elapsed := time.Since(start)
 
-	// Must hop reactively around 1.2s + PTO (strictly >= 1.1s and well below 15s dead-path eviction / 60s hopLoop).
-	require.GreaterOrEqual(t, elapsed, 1100*time.Millisecond)
+	// Must hop reactively around 2.5s + PTO (strictly >= 2.3s and well below 15s dead-path eviction / 60s hopLoop).
+	require.GreaterOrEqual(t, elapsed, 2300*time.Millisecond)
 	require.Less(t, elapsed, 11*time.Second)
 
 	qcAfter := out.activeQuicConn.Load()
@@ -648,7 +652,7 @@ func (r *singlePortSourceFilterRelay) loop() {
 	}
 }
 
-func TestHY2SinglePort1200msRebindLocalTransportZeroDropRecovery(t *testing.T) {
+func TestHY2SinglePort2500msRebindLocalTransportZeroDropRecovery(t *testing.T) {
 	echoLn, err := net.Listen("tcp4", "127.0.0.1:0")
 	require.NoError(t, err)
 	defer echoLn.Close()
@@ -773,8 +777,8 @@ func TestHY2SinglePort1200msRebindLocalTransportZeroDropRecovery(t *testing.T) {
 	}
 	elapsed := time.Since(start)
 
-	require.GreaterOrEqual(t, elapsed, 1100*time.Millisecond)
-	require.Less(t, elapsed, 8*time.Second)
+	require.GreaterOrEqual(t, elapsed, 2300*time.Millisecond)
+	require.Less(t, elapsed, 9*time.Second)
 
 	qcAfter := out.activeQuicConn.Load()
 	require.Same(t, qcBefore, qcAfter, "single-port RebindLocalTransport must keep *quic.Conn alive with zero stream drops")
@@ -784,10 +788,7 @@ func TestHY2SinglePort1200msRebindLocalTransportZeroDropRecovery(t *testing.T) {
 	require.Greater(t, Hy2PortHops(), hopsBefore, "Hy2PortHops atomic counter must increment")
 }
 
-func TestHY2TrafficDrivenPreventiveSourcePortRotationAndSafeRetry(t *testing.T) {
-	require.Equal(t, uint64(512<<20), hy2TrafficHopBytesThreshold)
-	require.Equal(t, 45*time.Second, hy2TrafficHopMinInterval)
-
+func TestHY2HealthySinglePortNeverRotatesLocalPortOnTrafficAndParksWatcherAtZeroHzWhenIdle(t *testing.T) {
 	echoLn, err := net.Listen("tcp4", "127.0.0.1:0")
 	require.NoError(t, err)
 	defer echoLn.Close()
@@ -831,7 +832,7 @@ func TestHY2TrafficDrivenPreventiveSourcePortRotationAndSafeRetry(t *testing.T) 
 	relay := newSinglePortSourceFilterRelay(t, srvUDP.LocalAddr().(*net.UDPAddr))
 
 	out, err := NewHysteria2(Hysteria2Option{
-		Name:           "hy2-traffic-qos-rotate",
+		Name:           "hy2-single-port-no-traffic-hop",
 		Server:         "127.0.0.1",
 		Port:           relay.Port(),
 		Password:       "pass-secret",
@@ -840,6 +841,8 @@ func TestHY2TrafficDrivenPreventiveSourcePortRotationAndSafeRetry(t *testing.T) 
 	})
 	require.NoError(t, err)
 	defer out.Close()
+	// Use a short 120ms threshold so any legacy 250ms/threshold polling loop would wake >=5 times in 700ms.
+	out.reactiveHopThreshold = 120 * time.Millisecond
 
 	// Verify SupportsSafeDialRetry contract on Hysteria2 and chained options.
 	require.True(t, out.SupportsSafeDialRetry())
@@ -850,33 +853,18 @@ func TestHY2TrafficDrivenPreventiveSourcePortRotationAndSafeRetry(t *testing.T) 
 	chainedCopy.DialerProxy = "upstream-chain"
 	require.False(t, (&Hysteria2{option: &chainedCopy}).SupportsSafeDialRetry())
 
-	out.trafficHopBytes = 32 * 1024
-	out.trafficHopMinInterval = 60 * time.Millisecond
-
 	hopsBefore := Hy2PortHops()
 	meta := &C.Metadata{NetWork: C.TCP, DstIP: echoAddr.Addr(), DstPort: echoAddr.Port()}
 	stream, err := out.DialContext(context.Background(), meta)
 	require.NoError(t, err)
 	defer stream.Close()
 
-	small := []byte("small-warmup")
-	_, err = stream.Write(small)
-	require.NoError(t, err)
-	smallEcho := make([]byte, len(small))
-	_, err = io.ReadFull(stream, smallEcho)
-	require.NoError(t, err)
-	require.Len(t, relay.SeenClientPorts(), 1)
-
-	// Wait past min-interval, then transfer >= 32 KiB on the live stream so
-	// preventive anti-QoS rotation triggers mid-transfer with zero drop.
-	time.Sleep(80 * time.Millisecond)
-
-	chunk := make([]byte, 24*1024)
+	chunk := make([]byte, 32*1024)
 	for i := range chunk {
 		chunk[i] = byte(i)
 	}
 	echoBuf := make([]byte, len(chunk))
-	for range 2 {
+	for range 8 {
 		_, err = stream.Write(chunk)
 		require.NoError(t, err)
 		_, err = io.ReadFull(stream, echoBuf)
@@ -884,14 +872,30 @@ func TestHY2TrafficDrivenPreventiveSourcePortRotationAndSafeRetry(t *testing.T) 
 		require.Equal(t, chunk, echoBuf)
 	}
 
-	require.Eventually(t, func() bool {
-		return len(relay.SeenClientPorts()) >= 2 && Hy2PortHops() > hopsBefore
-	}, 2*time.Second, 15*time.Millisecond, "traffic threshold + min interval must rotate local UDP source port with zero stream drop")
+	// Healthy 0%-loss single-port HY2 session must NEVER rotate local UDP source port.
+	require.Len(t, relay.SeenClientPorts(), 1)
+	require.Equal(t, hopsBefore, Hy2PortHops())
 
-	// Verify the same stream continues transferring data seamlessly after source-port rotation.
-	_, err = stream.Write(small)
+	// Wait for the watcher to enter its 0 Hz idle parked state after ACKs settle.
+	require.Eventually(t, func() bool {
+		return out.reactiveWatcherIdle.Load()
+	}, time.Second, 15*time.Millisecond, "watchReactivePortHop must park in 0 Hz idle mode once unanswered == 0")
+
+	loopsAtIdle := out.reactiveWatcherLoops.Load()
+	time.Sleep(650 * time.Millisecond)
+	require.Equal(t, loopsAtIdle, out.reactiveWatcherLoops.Load(),
+		"parked idle reactive watcher must incur 0 Hz wakeups while session is idle")
+	require.True(t, out.reactiveWatcherIdle.Load())
+
+	// Sending new data on a blackholed source port must wake the parked watcher via channel signal and hop cleanly!
+	initialPort := relay.SeenClientPorts()[0]
+	relay.BlockClientSourcePort(initialPort, true)
+	const afterIdle = "wake-from-0hz-idle-and-hop!"
+	_, err = stream.Write([]byte(afterIdle))
 	require.NoError(t, err)
-	_, err = io.ReadFull(stream, smallEcho)
+	reply := make([]byte, len(afterIdle))
+	_, err = io.ReadFull(stream, reply)
 	require.NoError(t, err)
-	require.Equal(t, small, smallEcho)
+	require.Equal(t, afterIdle, string(reply))
+	require.GreaterOrEqual(t, len(relay.SeenClientPorts()), 2)
 }

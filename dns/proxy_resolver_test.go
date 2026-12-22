@@ -446,4 +446,20 @@ func TestDNSProactive10sPrefetchPreservesShortTTLCacheHitsAndPostExpiryStrictnes
 	require.NoError(t, err)
 	require.Equal(t, []netip.Addr{netip.MustParseAddr("203.0.113.2")}, ips)
 	require.EqualValues(t, 2, longClient.queries.Load())
+
+	// 3) When background prefetch fails upstream, prefetchCacheEntry is bounded to a SINGLE
+	//    upstream attempt (zero 3x retry amplification while caller already received cached IP).
+	longClient.mu.Lock()
+	longClient.err = errors.New("simulated transient DoH timeout")
+	longClient.mu.Unlock()
+	advanceClock(40 * time.Second) // remaining = 5s <= 10s prefetch window
+	ips, err = proxyRes.LookupIPv4(t.Context(), "prefetch.example")
+	require.NoError(t, err)
+	require.Equal(t, []netip.Addr{netip.MustParseAddr("203.0.113.2")}, ips)
+
+	require.Eventually(t, func() bool {
+		return longClient.queries.Load() == 3
+	}, time.Second, 10*time.Millisecond)
+	time.Sleep(50 * time.Millisecond)
+	require.EqualValues(t, 3, longClient.queries.Load(), "background prefetchCacheEntry must perform at most 1 upstream attempt without retry amplification")
 }

@@ -2,21 +2,28 @@ package tunnel
 
 import (
 	"context"
+	"net"
+	"net/netip"
 	"reflect"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/metacubex/mihomo/component/resolver"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/log"
 )
 
 const (
-	maxPreWarmActiveLeaves   = 3
-	maxPreWarmUnwrapDepth    = 16
-	preWarmTimeout           = 4 * time.Second
-	preWarmActiveBurstWindow = 200 * time.Millisecond
+	maxPreWarmPrimaryLeaves      = 1
+	maxPreWarmSecondaryDNSLeaves = 2
+	maxPreWarmActiveLeaves       = maxPreWarmPrimaryLeaves + maxPreWarmSecondaryDNSLeaves
+	maxPreWarmUnwrapDepth        = 16
+	preWarmTimeout               = 4 * time.Second
+	preWarmDNSTimeout            = 3 * time.Second
+	preWarmActiveBurstWindow     = 200 * time.Millisecond
 )
 
 var (
@@ -57,13 +64,18 @@ func activePreWarmContext() context.Context {
 	return preWarmCtx
 }
 
-func isPreWarmableLeaf(p C.Proxy) (C.TransportPrewarmer, bool) {
-	if p == nil {
-		return nil, false
-	}
-	switch p.Type() {
+func isOutboundLeafType(tp C.AdapterType) bool {
+	switch tp {
 	case C.Direct, C.Reject, C.RejectDrop, C.Compatible, C.Pass, C.PassRule, C.Rematch, C.Dns,
 		C.Relay, C.Selector, C.Fallback, C.URLTest, C.LoadBalance:
+		return false
+	default:
+		return true
+	}
+}
+
+func isPreWarmableLeaf(p C.Proxy) (C.TransportPrewarmer, bool) {
+	if p == nil || !isOutboundLeafType(p.Type()) {
 		return nil, false
 	}
 	adapter := p.Adapter()
@@ -82,28 +94,77 @@ func isPreWarmableLeaf(p C.Proxy) (C.TransportPrewarmer, bool) {
 	return pw, ok
 }
 
-func unwrapPreWarmLeaf(p C.Proxy) (string, C.ProxyAdapter, C.TransportPrewarmer, bool) {
+func extractProxyServerDomainHost(p C.Proxy) string {
+	if p == nil || p.ProxyInfo().DialerProxy != "" {
+		return ""
+	}
+	rawAddr := strings.TrimSpace(p.Addr())
+	if rawAddr == "" {
+		return ""
+	}
+	host := rawAddr
+	if h, _, err := net.SplitHostPort(rawAddr); err == nil {
+		host = h
+	}
+	host = strings.TrimSpace(strings.Trim(host, "[]"))
+	if host == "" {
+		return ""
+	}
+	if _, err := netip.ParseAddr(host); err == nil {
+		return ""
+	}
+	return host
+}
+
+func preResolveProxyServerHost(ctx context.Context, host string) error {
+	if host == "" || resolver.ProxyServerHostResolver == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	dnsCtx, cancel := context.WithTimeout(ctx, preWarmDNSTimeout)
+	defer cancel()
+	_, err := resolver.LookupIPWithResolver(dnsCtx, host, resolver.ProxyServerHostResolver)
+	return err
+}
+
+func unwrapActiveOutboundLeaf(p C.Proxy) (string, C.ProxyAdapter, C.TransportPrewarmer, string, bool) {
 	current := p
 	for range maxPreWarmUnwrapDepth {
 		if current == nil {
-			return "", nil, nil, false
+			return "", nil, nil, "", false
 		}
 		next := current.Unwrap(nil, false)
 		if next == nil {
-			pw, ok := isPreWarmableLeaf(current)
-			if !ok {
-				return "", nil, nil, false
+			if !isOutboundLeafType(current.Type()) {
+				return "", nil, nil, "", false
 			}
-			return current.Name(), current.Adapter(), pw, true
+			pw, _ := isPreWarmableLeaf(current)
+			host := extractProxyServerDomainHost(current)
+			return current.Name(), current.Adapter(), pw, host, true
 		}
 		current = next
 	}
-	return "", nil, nil, false
+	return "", nil, nil, "", false
+}
+
+func unwrapPreWarmLeaf(p C.Proxy) (string, C.ProxyAdapter, C.TransportPrewarmer, bool) {
+	name, adapter, pw, _, ok := unwrapActiveOutboundLeaf(p)
+	if !ok || pw == nil {
+		return "", nil, nil, false
+	}
+	return name, adapter, pw, true
 }
 
 type preWarmTarget struct {
-	name      string
-	prewarmer C.TransportPrewarmer
+	name       string
+	prewarmer  C.TransportPrewarmer
+	serverHost string
+	dnsOnly    bool
 }
 
 func collectActivePreWarmTargets() []preWarmTarget {
@@ -131,7 +192,7 @@ func collectActivePreWarmTargets() []preWarmTarget {
 		if len(targets) >= maxPreWarmActiveLeaves || p == nil {
 			return
 		}
-		name, adapter, pw, ok := unwrapPreWarmLeaf(p)
+		name, adapter, pw, host, ok := unwrapActiveOutboundLeaf(p)
 		if !ok {
 			return
 		}
@@ -149,7 +210,13 @@ func collectActivePreWarmTargets() []preWarmTarget {
 		if name != "" {
 			seenNames[name] = struct{}{}
 		}
-		targets = append(targets, preWarmTarget{name: name, prewarmer: pw})
+		dnsOnly := len(targets) >= maxPreWarmPrimaryLeaves
+		targets = append(targets, preWarmTarget{
+			name:       name,
+			prewarmer:  pw,
+			serverHost: host,
+			dnsOnly:    dnsOnly,
+		})
 	}
 
 	if currentMode == Global {
@@ -208,11 +275,24 @@ func collectActivePreWarmTargets() []preWarmTarget {
 }
 
 func schedulePreWarmTarget(baseCtx context.Context, target preWarmTarget) {
-	if baseCtx == nil || baseCtx.Err() != nil || target.prewarmer == nil {
+	if baseCtx == nil || baseCtx.Err() != nil {
 		return
 	}
-	flightKey := target.name
-	if flightKey != "" {
+	if target.dnsOnly {
+		if target.serverHost == "" || resolver.ProxyServerHostResolver == nil {
+			return
+		}
+	} else if target.prewarmer == nil && (target.serverHost == "" || resolver.ProxyServerHostResolver == nil) {
+		return
+	}
+
+	flightKey := ""
+	if target.name != "" {
+		if target.dnsOnly {
+			flightKey = "dns:" + target.name
+		} else {
+			flightKey = "full:" + target.name
+		}
 		if _, loaded := preWarmInFlight.LoadOrStore(flightKey, struct{}{}); loaded {
 			return
 		}
@@ -236,6 +316,12 @@ func schedulePreWarmTarget(baseCtx context.Context, target preWarmTarget) {
 		if baseCtx.Err() != nil || Status() != Running {
 			return
 		}
+		if target.dnsOnly || target.prewarmer == nil {
+			if err := preResolveProxyServerHost(baseCtx, target.serverHost); err != nil {
+				log.Debugln("[PreWarm] DNS %s (%s) skipped/failed: %v", target.name, target.serverHost, err)
+			}
+			return
+		}
 		ctx, cancel := context.WithTimeout(baseCtx, preWarmTimeout)
 		defer cancel()
 		if err := target.prewarmer.PreWarmTransport(ctx); err != nil {
@@ -244,8 +330,10 @@ func schedulePreWarmTarget(baseCtx context.Context, target preWarmTarget) {
 	}()
 }
 
-// PreWarmActiveOutbounds asynchronously pre-warms up to 3 unique active leaf
-// outbounds when the tunnel is in Running state. Rapid bursts are coalesced.
+// PreWarmActiveOutbounds asynchronously performs full PreWarmTransport on ONLY
+// the 1 primary active outbound leaf (MATCH / top selector) and pre-resolves
+// proxy server hostname DNS (without opening idle QUIC sessions) for up to 2
+// secondary rule-group leaves when the tunnel is in Running state.
 func PreWarmActiveOutbounds() {
 	baseCtx := activePreWarmContext()
 	if baseCtx == nil {

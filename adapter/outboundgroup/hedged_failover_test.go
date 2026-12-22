@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -68,13 +69,13 @@ func newPipeOutboundConn(name string, kind C.AdapterType) (*hedgedTestConn, net.
 }
 
 func TestAdaptiveHedgeDelayClamping(t *testing.T) {
-	require.Equal(t, 420*time.Millisecond, adaptiveHedgeDelay(0))
-	require.Equal(t, 420*time.Millisecond, adaptiveHedgeDelay(0xffff))
-	require.Equal(t, 280*time.Millisecond, adaptiveHedgeDelay(40))
-	require.Equal(t, 280*time.Millisecond, adaptiveHedgeDelay(140))
-	require.Equal(t, 400*time.Millisecond, adaptiveHedgeDelay(200))
-	require.Equal(t, 600*time.Millisecond, adaptiveHedgeDelay(300))
-	require.Equal(t, 600*time.Millisecond, adaptiveHedgeDelay(900))
+	require.Equal(t, 1500*time.Millisecond, adaptiveHedgeDelay(0))
+	require.Equal(t, 1500*time.Millisecond, adaptiveHedgeDelay(0xffff))
+	require.Equal(t, 1200*time.Millisecond, adaptiveHedgeDelay(40))
+	require.Equal(t, 1200*time.Millisecond, adaptiveHedgeDelay(300))
+	require.Equal(t, 1800*time.Millisecond, adaptiveHedgeDelay(450))
+	require.Equal(t, 2400*time.Millisecond, adaptiveHedgeDelay(600))
+	require.Equal(t, 2400*time.Millisecond, adaptiveHedgeDelay(900))
 }
 
 func TestURLTestAndFallbackStaggeredHedgedFailoverClosesLatePrimaryAndIncrementsCounter(t *testing.T) {
@@ -135,8 +136,8 @@ func TestURLTestAndFallbackStaggeredHedgedFailoverClosesLatePrimaryAndIncrements
 				require.NoError(t, err)
 				elapsed := time.Since(started)
 
-				// Primary RTT=80ms => hedgeDelay=280ms + secondary 30ms = 310ms.
-				require.Equal(t, 310*time.Millisecond, elapsed)
+				// Primary RTT=80ms => hedgeDelay=1200ms + secondary 30ms = 1230ms.
+				require.Equal(t, 1230*time.Millisecond, elapsed)
 				require.Equal(t, int32(1), primary.dials.Load())
 				require.Equal(t, int32(1), secondary.dials.Load())
 				require.Greater(t, GroupFastFailovers(), beforeFailovers)
@@ -165,7 +166,7 @@ func TestHedgedFailoverSkipsNonSafeSecondaryToPreventSideEffects(t *testing.T) {
 			kind:          C.Hysteria2,
 			safeRetry:     true,
 			dialFn: func(ctx context.Context, _ *C.Metadata) (C.Conn, error) {
-				time.Sleep(500 * time.Millisecond)
+				time.Sleep(1500 * time.Millisecond)
 				return pWrapped, nil
 			},
 		}
@@ -341,4 +342,116 @@ func TestUDPListenPacketFastFailoverUnsupportedAndTimeout(t *testing.T) {
 	require.Equal(t, int32(1), failingUDPPrimary.udpDials.Load())
 	require.Equal(t, int32(2), udpBackup.udpDials.Load())
 	require.Greater(t, GroupFastFailovers(), before2)
+}
+
+func TestPerGroupPrimarySingleInFlightExploratoryHedgeGuardBlocks12SocketStorm(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var maxConcurrentSecondary atomic.Int32
+		var activeSecondary atomic.Int32
+
+		primary := &hedgedTestProxy{
+			measuredProxy: &measuredProxy{name: "cold-primary", delay: 80, alive: true},
+			kind:          C.Hysteria2,
+			safeRetry:     true,
+			dialFn: func(ctx context.Context, _ *C.Metadata) (C.Conn, error) {
+				// Simulate a cold 2-RTT + DNS handshake taking 1350ms (> 1200ms hedgeMinDelay)
+				// while the 1 exploratory secondary dial is still running (300ms -> 1500ms).
+				timer := time.NewTimer(1350 * time.Millisecond)
+				defer timer.Stop()
+				select {
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				case <-timer.C:
+					_, peer, wrapped := newPipeOutboundConn("cold-primary", C.Hysteria2)
+					_ = peer.Close()
+					return wrapped, nil
+				}
+			},
+		}
+		secondary := &hedgedTestProxy{
+			measuredProxy: &measuredProxy{name: "backup-secondary", delay: 120, alive: true},
+			kind:          C.Vless,
+			safeRetry:     true,
+			dialFn: func(ctx context.Context, _ *C.Metadata) (C.Conn, error) {
+				cur := activeSecondary.Add(1)
+				for {
+					prev := maxConcurrentSecondary.Load()
+					if cur <= prev || maxConcurrentSecondary.CompareAndSwap(prev, cur) {
+						break
+					}
+				}
+				defer activeSecondary.Add(-1)
+				timer := time.NewTimer(300 * time.Millisecond)
+				defer timer.Stop()
+				select {
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				case <-timer.C:
+					_, peer, wrapped := newPipeOutboundConn("backup-secondary", C.Vless)
+					_ = peer.Close()
+					return wrapped, nil
+				}
+			},
+		}
+
+		provider := &countingHealthProvider{measuredProvider: &measuredProvider{proxies: []C.Proxy{primary, secondary}, version: 1}}
+		g, err := NewURLTest(GroupCommonOption{Name: "auto-burst", URL: "https://probe.invalid/"}, URLTestOption{}, primary, []P.ProxyProvider{provider})
+		require.NoError(t, err)
+
+		const parallelSockets = 12
+		var wg sync.WaitGroup
+		errCh := make(chan error, parallelSockets)
+		for range parallelSockets {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				c, derr := g.DialContext(t.Context(), &C.Metadata{NetWork: C.TCP, Host: "burst.example", DstPort: 443})
+				if derr != nil {
+					errCh <- derr
+					return
+				}
+				_ = c.Close()
+			}()
+		}
+		wg.Wait()
+		close(errCh)
+		for derr := range errCh {
+			require.NoError(t, derr)
+		}
+		synctest.Wait()
+
+		require.Equal(t, int32(parallelSockets), primary.dials.Load())
+		require.Equal(t, int32(1), secondary.dials.Load(), "12 parallel sockets must fire at most 1 concurrent exploratory secondary hedge dial")
+		require.Equal(t, int32(1), maxConcurrentSecondary.Load())
+	})
+}
+
+func TestRemoteTargetErrorVsTLSAlertClassificationInCircuitBreaker(t *testing.T) {
+	var breaker passiveCircuitBreaker
+	hy2Node := &hedgedTestProxy{
+		measuredProxy: &measuredProxy{name: "hy2-healthy", delay: 45, alive: true},
+		kind:          C.Hysteria2,
+	}
+	now := time.Now()
+
+	// 1) HY2 ReadTCPResponse target-side refusals ("remote error: ...") prove the tunnel is alive.
+	for range 5 {
+		recorded := breaker.recordFailure(hy2Node, context.Background(), errors.New("remote error: dial tcp 127.0.0.1:9999: connect: connection refused"), now)
+		require.False(t, recorded, "target-side remote error must never penalize or quarantine a healthy HY2 node")
+	}
+	pen, quar := breaker.stateFor(hy2Node, "https://probe.invalid/", now)
+	require.False(t, pen)
+	require.False(t, quar)
+
+	// 2) Local closed socket / canceled caller context must also be ignored.
+	require.False(t, breaker.recordFailure(hy2Node, context.Background(), net.ErrClosed, now))
+
+	// 3) Go TLS alert OpErrors ("remote error: tls: ...") ARE real proxy handshake failures and MUST record failure.
+	tlsAlertErr := &net.OpError{Op: "remote error", Err: errors.New("tls: handshake failure")}
+	require.False(t, isHY2RemoteTargetError(tlsAlertErr))
+	require.True(t, breaker.recordFailure(hy2Node, context.Background(), tlsAlertErr, now))
+	require.True(t, breaker.recordFailure(hy2Node, context.Background(), errors.New("remote error: tls: internal error"), now))
+	pen, quar = breaker.stateFor(hy2Node, "https://probe.invalid/", now)
+	require.True(t, pen)
+	require.True(t, quar)
 }

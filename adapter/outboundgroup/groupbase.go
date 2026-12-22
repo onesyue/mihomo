@@ -278,6 +278,11 @@ func (gb *GroupBase) onDialFailed(adapterType C.AdapterType, err error, fn func(
 		return
 	}
 
+	if isHY2RemoteTargetError(err) {
+		gb.onDialSuccess()
+		return
+	}
+
 	go func() {
 		if strings.Contains(err.Error(), "connection refused") {
 			fn()

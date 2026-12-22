@@ -89,3 +89,35 @@ func TestURLTestHysteresisDoesNotRetainUnavailableOrRemovedProxy(t *testing.T) {
 		})
 	}
 }
+
+func TestURLTestDefaultsZeroToleranceTo50msAntiJitter(t *testing.T) {
+	current := &measuredProxy{name: "current", delay: 100, alive: true}
+	alternate := &measuredProxy{name: "alternate", delay: 140, alive: true}
+	provider := &measuredProvider{proxies: []C.Proxy{current, alternate}, version: 1}
+	group, err := NewURLTest(
+		GroupCommonOption{Name: "auto-default-tol", URL: "https://probe.invalid/"},
+		URLTestOption{}, // Tolerance omitted (0) -> must default to 50ms
+		current,
+		[]P.ProxyProvider{provider},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if group.tolerance != 50 {
+		t.Fatalf("tolerance = %d, want 50", group.tolerance)
+	}
+	if got := group.Now(); got != "current" {
+		t.Fatalf("initial = %s, want current", got)
+	}
+	// 1ms..50ms improvement must NOT thrash fastNode; 51ms improvement switches cleanly.
+	alternate.delay = 50
+	group.fastSingle.Reset()
+	if got := group.Now(); got != "current" {
+		t.Fatalf("50ms diff switched prematurely to %s", got)
+	}
+	alternate.delay = 49
+	group.fastSingle.Reset()
+	if got := group.Now(); got != "alternate" {
+		t.Fatalf("51ms improvement did not switch: got %s", got)
+	}
+}

@@ -579,16 +579,20 @@ func (b *benchLoopbackPacketConn) SetReadDeadline(time.Time) error  { return nil
 func (b *benchLoopbackPacketConn) SetWriteDeadline(time.Time) error { return nil }
 
 func TestHY2IOSReceiveWindowHardCap(t *testing.T) {
-	// 1) Default zero values after sing-quic NewClient fills defaults (or raw 0).
+	// 1) Default zero values on iOS use progressive QUIC receive windows:
+	//    512 KiB -> 4 MiB stream, 1.5 MiB -> 8 MiB connection.
 	iosZero := &quic.Config{}
+	require.True(t, hy2ReceiveWindowsNeedIOSClamp("ios", iosZero))
 	clampHY2ReceiveWindowsForGOOS("ios", iosZero)
-	require.Equal(t, iosHY2MaxStreamReceiveWindow, iosZero.InitialStreamReceiveWindow)
-	require.Equal(t, iosHY2MaxStreamReceiveWindow, iosZero.MaxStreamReceiveWindow)
-	require.Equal(t, iosHY2MaxConnectionReceiveWindow, iosZero.InitialConnectionReceiveWindow)
-	require.Equal(t, iosHY2MaxConnectionReceiveWindow, iosZero.MaxConnectionReceiveWindow)
+	require.False(t, hy2ReceiveWindowsNeedIOSClamp("ios", iosZero))
+	require.Equal(t, uint64(512*1024), iosZero.InitialStreamReceiveWindow)
+	require.Equal(t, uint64(4<<20), iosZero.MaxStreamReceiveWindow)
+	require.Equal(t, uint64(1536*1024), iosZero.InitialConnectionReceiveWindow)
+	require.Equal(t, uint64(8<<20), iosZero.MaxConnectionReceiveWindow)
 
 	// 2) Oversized external proxy-provider values (e.g., 32/64 MiB stream, 64/128 MiB conn)
-	//    must be hard-capped to 8 MiB / 12 MiB on iOS so Jetsam (50 MiB) cannot trigger.
+	//    must be clamped to 512 KiB/4 MiB stream and 1.5 MiB/8 MiB connection on iOS
+	//    so PacketTunnel stays safely under the 50 MiB Jetsam ceiling.
 	iosOversized := &quic.Config{
 		InitialStreamReceiveWindow:     32 << 20,
 		MaxStreamReceiveWindow:         64 << 20,
@@ -598,24 +602,24 @@ func TestHY2IOSReceiveWindowHardCap(t *testing.T) {
 	require.True(t, hy2ReceiveWindowsNeedIOSClamp("ios", iosOversized))
 	clampHY2ReceiveWindowsForGOOS("ios", iosOversized)
 	require.False(t, hy2ReceiveWindowsNeedIOSClamp("ios", iosOversized))
-	require.Equal(t, uint64(8<<20), iosOversized.InitialStreamReceiveWindow)
-	require.Equal(t, uint64(8<<20), iosOversized.MaxStreamReceiveWindow)
-	require.Equal(t, uint64(12<<20), iosOversized.InitialConnectionReceiveWindow)
-	require.Equal(t, uint64(12<<20), iosOversized.MaxConnectionReceiveWindow)
+	require.Equal(t, uint64(512*1024), iosOversized.InitialStreamReceiveWindow)
+	require.Equal(t, uint64(4<<20), iosOversized.MaxStreamReceiveWindow)
+	require.Equal(t, uint64(1536*1024), iosOversized.InitialConnectionReceiveWindow)
+	require.Equal(t, uint64(8<<20), iosOversized.MaxConnectionReceiveWindow)
 
-	// 3) Smaller explicit iOS values (e.g. 4/6 MiB stream, 6/10 MiB conn) stay intact.
+	// 3) Smaller explicit iOS values (e.g. 256 KiB/2 MiB stream, 1 MiB/6 MiB conn) stay intact.
 	iosSmaller := &quic.Config{
-		InitialStreamReceiveWindow:     4 << 20,
-		MaxStreamReceiveWindow:         6 << 20,
-		InitialConnectionReceiveWindow: 6 << 20,
-		MaxConnectionReceiveWindow:     10 << 20,
+		InitialStreamReceiveWindow:     256 * 1024,
+		MaxStreamReceiveWindow:         2 << 20,
+		InitialConnectionReceiveWindow: 1 << 20,
+		MaxConnectionReceiveWindow:     6 << 20,
 	}
 	require.False(t, hy2ReceiveWindowsNeedIOSClamp("ios", iosSmaller))
 	clampHY2ReceiveWindowsForGOOS("ios", iosSmaller)
-	require.Equal(t, uint64(4<<20), iosSmaller.InitialStreamReceiveWindow)
-	require.Equal(t, uint64(6<<20), iosSmaller.MaxStreamReceiveWindow)
-	require.Equal(t, uint64(6<<20), iosSmaller.InitialConnectionReceiveWindow)
-	require.Equal(t, uint64(10<<20), iosSmaller.MaxConnectionReceiveWindow)
+	require.Equal(t, uint64(256*1024), iosSmaller.InitialStreamReceiveWindow)
+	require.Equal(t, uint64(2<<20), iosSmaller.MaxStreamReceiveWindow)
+	require.Equal(t, uint64(1<<20), iosSmaller.InitialConnectionReceiveWindow)
+	require.Equal(t, uint64(6<<20), iosSmaller.MaxConnectionReceiveWindow)
 
 	// 4) Desktop / Android targets keep mainstream 16/32 MiB+ windows untouched.
 	for _, goos := range []string{"darwin", "linux", "windows", "android"} {

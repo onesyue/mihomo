@@ -131,7 +131,7 @@ func (f *Fallback) DialContext(ctx context.Context, metadata *C.Metadata) (C.Con
 
 		if N.NeedHandshake(c) {
 			c = callback.NewHandshakeCallBackConn(c, func(err error) {
-				if err == nil {
+				if err == nil || isHY2RemoteTargetError(err) {
 					f.breaker.recordSuccess(proxy)
 					f.onDialSuccess()
 				} else {

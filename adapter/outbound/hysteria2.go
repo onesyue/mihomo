@@ -46,11 +46,14 @@ const (
 	// ResetTransport() on network transitions.
 	defaultHY2HandshakeTimeoutSeconds = 8
 
-	// Hard ceilings for iOS NEPacketTunnelProvider (~50 MiB Jetsam limit),
-	// enforced in Go so external proxy-providers or raw configs cannot bypass
-	// client-side YAML preprocessing.
-	iosHY2MaxStreamReceiveWindow     uint64 = 8 << 20
-	iosHY2MaxConnectionReceiveWindow uint64 = 12 << 20
+	// Progressive QUIC receive windows for iOS NEPacketTunnelProvider (~50 MiB
+	// Jetsam limit), enforced in Go so external proxy-providers or raw configs
+	// cannot bypass client-side YAML preprocessing: start small (512 KiB stream /
+	// 1.5 MiB connection) and allow quic-go flow-control auto-tuning up to 4/8 MiB.
+	iosHY2InitialStreamReceiveWindow     uint64 = 512 * 1024
+	iosHY2InitialConnectionReceiveWindow uint64 = 1536 * 1024
+	iosHY2MaxStreamReceiveWindow         uint64 = 4 << 20
+	iosHY2MaxConnectionReceiveWindow     uint64 = 8 << 20
 
 	// Mainstream full receive windows for Desktop / Android so first-RTT high-BDP
 	// bursts start at 16/32 MiB instead of sing-quic's 8/20 MiB fallback.
@@ -87,13 +90,15 @@ func hy2ReceiveWindowsNeedIOSClamp(goos string, cfg *quic.Config) bool {
 		return false
 	}
 	return cfg.InitialStreamReceiveWindow == 0 ||
-		cfg.InitialStreamReceiveWindow > iosHY2MaxStreamReceiveWindow ||
+		cfg.InitialStreamReceiveWindow > iosHY2InitialStreamReceiveWindow ||
 		cfg.MaxStreamReceiveWindow == 0 ||
 		cfg.MaxStreamReceiveWindow > iosHY2MaxStreamReceiveWindow ||
+		cfg.InitialStreamReceiveWindow > cfg.MaxStreamReceiveWindow ||
 		cfg.InitialConnectionReceiveWindow == 0 ||
-		cfg.InitialConnectionReceiveWindow > iosHY2MaxConnectionReceiveWindow ||
+		cfg.InitialConnectionReceiveWindow > iosHY2InitialConnectionReceiveWindow ||
 		cfg.MaxConnectionReceiveWindow == 0 ||
-		cfg.MaxConnectionReceiveWindow > iosHY2MaxConnectionReceiveWindow
+		cfg.MaxConnectionReceiveWindow > iosHY2MaxConnectionReceiveWindow ||
+		cfg.InitialConnectionReceiveWindow > cfg.MaxConnectionReceiveWindow
 }
 
 func hy2ReceiveWindowsNeedNormalize(goos string, cfg *quic.Config) bool {
@@ -116,20 +121,20 @@ func clampHY2ReceiveWindowsForGOOS(goos string, cfg *quic.Config) {
 		return
 	}
 	if goos == "ios" {
-		if cfg.InitialStreamReceiveWindow == 0 || cfg.InitialStreamReceiveWindow > iosHY2MaxStreamReceiveWindow {
-			cfg.InitialStreamReceiveWindow = iosHY2MaxStreamReceiveWindow
-		}
 		if cfg.MaxStreamReceiveWindow == 0 || cfg.MaxStreamReceiveWindow > iosHY2MaxStreamReceiveWindow {
 			cfg.MaxStreamReceiveWindow = iosHY2MaxStreamReceiveWindow
+		}
+		if cfg.InitialStreamReceiveWindow == 0 || cfg.InitialStreamReceiveWindow > iosHY2InitialStreamReceiveWindow {
+			cfg.InitialStreamReceiveWindow = iosHY2InitialStreamReceiveWindow
 		}
 		if cfg.InitialStreamReceiveWindow > cfg.MaxStreamReceiveWindow {
 			cfg.InitialStreamReceiveWindow = cfg.MaxStreamReceiveWindow
 		}
-		if cfg.InitialConnectionReceiveWindow == 0 || cfg.InitialConnectionReceiveWindow > iosHY2MaxConnectionReceiveWindow {
-			cfg.InitialConnectionReceiveWindow = iosHY2MaxConnectionReceiveWindow
-		}
 		if cfg.MaxConnectionReceiveWindow == 0 || cfg.MaxConnectionReceiveWindow > iosHY2MaxConnectionReceiveWindow {
 			cfg.MaxConnectionReceiveWindow = iosHY2MaxConnectionReceiveWindow
+		}
+		if cfg.InitialConnectionReceiveWindow == 0 || cfg.InitialConnectionReceiveWindow > iosHY2InitialConnectionReceiveWindow {
+			cfg.InitialConnectionReceiveWindow = iosHY2InitialConnectionReceiveWindow
 		}
 		if cfg.InitialConnectionReceiveWindow > cfg.MaxConnectionReceiveWindow {
 			cfg.InitialConnectionReceiveWindow = cfg.MaxConnectionReceiveWindow
@@ -161,7 +166,7 @@ var _ C.TransportPrewarmer = (*Hysteria2)(nil)
 var _ C.SafeDialRetryer = (*Hysteria2)(nil)
 
 // Hy2PortHops returns the cumulative lock-free count of Hysteria2 zero-drop
-// local/remote UDP port hot-rebinds and traffic-driven anti-QoS rotations.
+// reactive local/remote UDP port hot-rebinds.
 func Hy2PortHops() uint64 {
 	return statistic.Hy2PortHops()
 }
@@ -179,13 +184,11 @@ type Hysteria2 struct {
 	geckoMaxPacketSize      int
 	reactiveHopThreshold    time.Duration
 	reactiveHopCooldown     time.Duration
-	trafficHopBytes         uint64
-	trafficHopMinInterval   time.Duration
 	activeQuicConn          atomic.Pointer[quic.Conn]
 	lastReactiveHopUnixNano atomic.Int64
-	lastPortHopUnixNano     atomic.Int64
-	bytesSinceLastHop       atomic.Uint64
-	trafficHopWakeCh        chan struct{}
+	reactiveWatcherIdle     atomic.Bool
+	reactiveWatcherLoops    atomic.Uint64
+	reactiveWakeCh          chan struct{}
 	rebindMu                sync.Mutex
 }
 
@@ -206,11 +209,31 @@ func (h *Hysteria2) canReactivePortHop() bool {
 	return h.dialer != nil || len(h.serverPorts) > 1
 }
 
-func (h *Hysteria2) hopThreshold() time.Duration {
+func effectiveHY2ReactiveHopThreshold(base, srtt, deadTimeout time.Duration) time.Duration {
+	if base <= 0 {
+		return 0
+	}
+	thresh := base
+	if srtt > 0 && srtt <= time.Minute {
+		if scaled := hy2ReactiveHopSRTTMultiplier * srtt; scaled > thresh {
+			thresh = scaled
+		}
+	}
+	if deadTimeout > base && thresh >= deadTimeout {
+		thresh = max(base, deadTimeout-time.Second)
+	}
+	return thresh
+}
+
+func (h *Hysteria2) hopThresholdForConn(qc *quic.Conn) time.Duration {
 	if h != nil && h.reactiveHopThreshold > 0 {
 		return h.reactiveHopThreshold
 	}
-	return hy2ReactiveHopThreshold
+	var srtt time.Duration
+	if qc != nil {
+		srtt = qc.ConnectionStats().SmoothedRTT
+	}
+	return effectiveHY2ReactiveHopThreshold(hy2ReactiveHopThreshold, srtt, hy2DeadPathTimeout)
 }
 
 func (h *Hysteria2) hopCooldown() time.Duration {
@@ -220,35 +243,27 @@ func (h *Hysteria2) hopCooldown() time.Duration {
 	return hy2ReactiveHopCooldown
 }
 
-func (h *Hysteria2) trafficBytesThreshold() uint64 {
-	if h != nil && h.trafficHopBytes > 0 {
-		return h.trafficHopBytes
-	}
-	return hy2TrafficHopBytesThreshold
-}
-
-func (h *Hysteria2) trafficMinInterval() time.Duration {
-	if h != nil && h.trafficHopMinInterval > 0 {
-		return h.trafficHopMinInterval
-	}
-	return hy2TrafficHopMinInterval
-}
-
-func (h *Hysteria2) recordSessionTraffic(qc *quic.Conn, n uint64) {
-	if h == nil || n == 0 || qc == nil || h.activeQuicConn.Load() != qc {
-		return
-	}
-	total := h.bytesSinceLastHop.Add(n)
-	thresh := h.trafficBytesThreshold()
-	if thresh == 0 || total < thresh {
-		return
-	}
-	if ch := h.trafficHopWakeCh; ch != nil {
-		select {
-		case ch <- struct{}{}:
-		default:
+func (h *Hysteria2) notifyOutboundPacketSent() {
+	if h != nil && h.reactiveWatcherIdle.Load() {
+		if h.reactiveWatcherIdle.CompareAndSwap(true, false) {
+			if ch := h.reactiveWakeCh; ch != nil {
+				select {
+				case ch <- struct{}{}:
+				default:
+				}
+			}
 		}
 	}
+}
+
+func (h *Hysteria2) wrapSessionPacketConn(pc net.PacketConn) net.PacketConn {
+	if len(h.geckoPSK) > 0 {
+		return wrapGeckoPacketConnForOwner(pc, h.geckoPSK, h.geckoMinPacketSize, h.geckoMaxPacketSize, h)
+	}
+	if len(h.salamanderPSK) > 0 {
+		return wrapSalamanderPacketConnForOwner(pc, h.salamanderPSK, h)
+	}
+	return wrapPlainHY2NotifyPacketConn(pc, h)
 }
 
 func (h *Hysteria2) openRebindTransport(ctx context.Context, targetAddr *net.UDPAddr) (*quic.Transport, error) {
@@ -262,11 +277,7 @@ func (h *Hysteria2) openRebindTransport(ctx context.Context, targetAddr *net.UDP
 		return nil, err
 	}
 	quic.ConfigurePacketConnBuffers(unwrapHY2RawPacketConn(pc))
-	if len(h.geckoPSK) > 0 {
-		pc = wrapGeckoPacketConn(pc, h.geckoPSK, h.geckoMinPacketSize, h.geckoMaxPacketSize)
-	} else if len(h.salamanderPSK) > 0 {
-		pc = wrapSalamanderPacketConn(pc, h.salamanderPSK)
-	}
+	pc = h.wrapSessionPacketConn(pc)
 	tr := &quic.Transport{
 		Conn: pc,
 	}
@@ -318,8 +329,6 @@ func (h *Hysteria2) performPortHopLocked(qc *quic.Conn, nowNano int64) bool {
 		return false
 	}
 
-	h.bytesSinceLastHop.Store(0)
-	h.lastPortHopUnixNano.Store(nowNano)
 	statistic.RecordHy2PortHop()
 	return true
 }
@@ -364,13 +373,13 @@ func pickDifferentHY2Port(ports []uint16, currentPort int) (uint16, bool) {
 // maybeReactivePortHop hot-rebinds qc's local ephemeral UDP source port via
 // RebindLocalTransport(newTr, true) (and steps remote port if len(serverPorts) > 1)
 // when ack-eliciting packets have gone unanswered for at least
-// hy2ReactiveHopThreshold (1.2s) and hy2ReactiveHopCooldown (2s) has elapsed,
-// preserving QUIC streams and BBR state with zero drops.
+// max(hy2ReactiveHopThreshold, 6*SRTT) and hy2ReactiveHopCooldown (>=5s) has
+// elapsed, preserving QUIC streams and BBR state with zero drops.
 func (h *Hysteria2) maybeReactivePortHop(qc *quic.Conn) bool {
 	if !h.canReactivePortHop() || qc == nil || qc.Context().Err() != nil {
 		return false
 	}
-	hopThreshold := h.hopThreshold()
+	hopThreshold := h.hopThresholdForConn(qc)
 	if hopThreshold <= 0 {
 		return false
 	}
@@ -410,41 +419,8 @@ func (h *Hysteria2) maybeReactivePortHop(qc *quic.Conn) bool {
 	return true
 }
 
-// maybeTrafficPortHop preventively hot-rebinds qc's local ephemeral UDP source
-// port (and steps remote port when configured) once session traffic reaches
-// trafficBytesThreshold (512 MiB) and at least trafficMinInterval (45s) has
-// elapsed since connection establishment or the previous port rotation.
-func (h *Hysteria2) maybeTrafficPortHop(qc *quic.Conn) bool {
-	if !h.canReactivePortHop() || qc == nil || qc.Context().Err() != nil {
-		return false
-	}
-	bytesThresh := h.trafficBytesThreshold()
-	if bytesThresh == 0 || h.bytesSinceLastHop.Load() < bytesThresh {
-		return false
-	}
-	if deadThreshold := hy2DeadPathTimeout; deadThreshold > 0 && qc.UnansweredAckElicitingDuration() >= deadThreshold {
-		return false
-	}
-	intervalNano := h.trafficMinInterval().Nanoseconds()
-	nowNano := time.Now().UnixNano()
-	if last := h.lastPortHopUnixNano.Load(); last > 0 && intervalNano > 0 && nowNano-last < intervalNano {
-		return false
-	}
-
-	h.rebindMu.Lock()
-	defer h.rebindMu.Unlock()
-	if h.bytesSinceLastHop.Load() < bytesThresh {
-		return false
-	}
-	nowNano = time.Now().UnixNano()
-	if last := h.lastPortHopUnixNano.Load(); last > 0 && intervalNano > 0 && nowNano-last < intervalNano {
-		return false
-	}
-	return h.performPortHopLocked(qc, nowNano)
-}
-
-func (h *Hysteria2) nextReactiveHopDelay(unanswered time.Duration) time.Duration {
-	hopThreshold := h.hopThreshold()
+func (h *Hysteria2) nextReactiveHopDelay(qc *quic.Conn, unanswered time.Duration) time.Duration {
+	hopThreshold := h.hopThresholdForConn(qc)
 	if !h.canReactivePortHop() || hopThreshold <= 0 {
 		return 0
 	}
@@ -465,49 +441,63 @@ func (h *Hysteria2) nextReactiveHopDelay(unanswered time.Duration) time.Duration
 	return max(10*time.Millisecond, cooldown)
 }
 
-func (h *Hysteria2) reactiveWatcherNextWait(qc *quic.Conn) time.Duration {
-	hopThreshold := h.hopThreshold()
-	if hopThreshold <= 0 {
-		return time.Second
-	}
-	idlePoll := min(hopThreshold, 250*time.Millisecond)
-	if idlePoll < 10*time.Millisecond {
-		idlePoll = 10 * time.Millisecond
-	}
-	if qc == nil {
-		return idlePoll
-	}
-	unanswered := qc.UnansweredAckElicitingDuration()
-	if unanswered <= 0 {
-		return idlePoll
-	}
-	return min(idlePoll, h.nextReactiveHopDelay(unanswered))
-}
-
 func (h *Hysteria2) watchReactivePortHop(qc *quic.Conn) {
 	if !h.canReactivePortHop() || qc == nil {
 		return
 	}
-	wakeCh := h.trafficHopWakeCh
-	timer := time.NewTimer(h.reactiveWatcherNextWait(qc))
-	defer timer.Stop()
+	wakeCh := h.reactiveWakeCh
+	timer := time.NewTimer(time.Hour)
+	if !timer.Stop() {
+		select {
+		case <-timer.C:
+		default:
+		}
+	}
+	defer func() {
+		h.reactiveWatcherIdle.Store(false)
+		timer.Stop()
+	}()
+
 	for {
+		if qc.Context().Err() != nil || h.activeQuicConn.Load() != qc {
+			return
+		}
+		pktsBefore := qc.ConnectionStats().PacketsSent
+		unanswered := qc.UnansweredAckElicitingDuration()
+		if unanswered <= 0 {
+			h.reactiveWatcherIdle.Store(true)
+			unanswered = qc.UnansweredAckElicitingDuration()
+			if unanswered <= 0 && qc.ConnectionStats().PacketsSent == pktsBefore {
+				// 0 Hz idle park: zero timer wakeups until an outbound packet is sent.
+				select {
+				case <-qc.Context().Done():
+					return
+				case <-wakeCh:
+					if qc.Context().Err() != nil || h.activeQuicConn.Load() != qc {
+						return
+					}
+					h.reactiveWatcherLoops.Add(1)
+					unanswered = qc.UnansweredAckElicitingDuration()
+				}
+			} else {
+				h.reactiveWatcherIdle.Store(false)
+			}
+		}
+
+		wait := h.nextReactiveHopDelay(qc, unanswered)
+		if wait <= 0 {
+			wait = max(10*time.Millisecond, h.hopThresholdForConn(qc))
+		}
+		timer.Reset(wait)
 		select {
 		case <-qc.Context().Done():
 			return
-		case <-wakeCh:
-			if qc.Context().Err() != nil || h.activeQuicConn.Load() != qc {
-				return
-			}
-			h.maybeTrafficPortHop(qc)
 		case <-timer.C:
+			h.reactiveWatcherLoops.Add(1)
 			if qc.Context().Err() != nil || h.activeQuicConn.Load() != qc {
 				return
 			}
-			if !h.maybeReactivePortHop(qc) {
-				h.maybeTrafficPortHop(qc)
-			}
-			timer.Reset(h.reactiveWatcherNextWait(qc))
+			h.maybeReactivePortHop(qc)
 		}
 	}
 }
@@ -636,7 +626,7 @@ func (h *Hysteria2) ListenPacketContext(ctx context.Context, metadata *C.Metadat
 	if pc == nil {
 		return nil, errors.New("packetConn is nil")
 	}
-	return NewPacketConn(N.NewThreadSafePacketConn(newHY2SessionPacketConn(pc, h, h.activeQuicConn.Load())), h), nil
+	return NewPacketConn(N.NewThreadSafePacketConn(pc), h), nil
 }
 
 // PreWarmTransport proactively establishes the multiplexed QUIC 1-RTT + /auth
@@ -681,8 +671,7 @@ func (h *Hysteria2) PreWarmTransport(ctx context.Context) error {
 // BBR congestion state.
 func (h *Hysteria2) ResetTransport() {
 	h.lastReactiveHopUnixNano.Store(0)
-	h.lastPortHopUnixNano.Store(0)
-	h.bytesSinceLastHop.Store(0)
+	h.reactiveWatcherIdle.Store(false)
 	if qc := h.activeQuicConn.Swap(nil); qc != nil {
 		_ = qc.CloseWithError(0, "network changed")
 	}
@@ -722,8 +711,8 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
 			RoutingMark:  option.RoutingMark,
 			Prefer:       option.IPVersion,
 		}),
-		option:           &option,
-		trafficHopWakeCh: make(chan struct{}, 1),
+		option:         &option,
+		reactiveWakeCh: make(chan struct{}, 1),
 	}
 	outbound.dialer = option.NewDialer(outbound.DialOptions())
 
@@ -841,12 +830,7 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
 					return nil, err
 				}
 				quic.ConfigurePacketConnBuffers(unwrapHY2RawPacketConn(pc))
-				if len(geckoPSK) > 0 {
-					pc = wrapGeckoPacketConn(pc, geckoPSK, geckoMinPacketSize, geckoMaxPacketSize)
-				} else if len(salamanderPSK) > 0 {
-					pc = wrapSalamanderPacketConn(pc, salamanderPSK)
-				}
-				return pc, nil
+				return outbound.wrapSessionPacketConn(pc), nil
 			})
 			dialCfg := cfg
 			if dialCfg == nil {
@@ -862,8 +846,7 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
 			pc, qc, err := common.DialQuic(ctx, addr, outbound.DialOptions(), wrappedDialer, tlsCfg, dialCfg, common.DialQuicOption{Early: early})
 			if err == nil && qc != nil {
 				outbound.lastReactiveHopUnixNano.Store(0)
-				outbound.lastPortHopUnixNano.Store(time.Now().UnixNano())
-				outbound.bytesSinceLastHop.Store(0)
+				outbound.reactiveWatcherIdle.Store(false)
 				outbound.activeQuicConn.Store(qc)
 				if outbound.canReactivePortHop() {
 					go outbound.watchReactivePortHop(qc)

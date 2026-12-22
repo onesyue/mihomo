@@ -14,6 +14,8 @@ import (
 	P "github.com/metacubex/mihomo/constant/provider"
 )
 
+const defaultURLTestToleranceMS uint16 = 50
+
 type URLTestOption struct {
 	Tolerance uint16 `group:"tolerance,omitempty"`
 }
@@ -126,7 +128,7 @@ func (u *URLTest) DialContext(ctx context.Context, metadata *C.Metadata) (c C.Co
 
 		if N.NeedHandshake(c) {
 			c = callback.NewHandshakeCallBackConn(c, func(err error) {
-				if err == nil {
+				if err == nil || isHY2RemoteTargetError(err) {
 					u.breaker.recordSuccess(proxy)
 					u.onDialSuccess()
 				} else {
@@ -381,6 +383,10 @@ func NewURLTest(option GroupCommonOption, urlTestOption URLTestOption, emptyFall
 	if emptyFallback == nil {
 		return nil, errors.New("empty fallback proxy not exist")
 	}
+	tolerance := urlTestOption.Tolerance
+	if tolerance == 0 {
+		tolerance = defaultURLTestToleranceMS
+	}
 	urlTest := &URLTest{
 		automaticSelection: newAutomaticSelection(option.AdvisoryRetry),
 		GroupBase: NewGroupBase(GroupBaseOption{
@@ -400,7 +406,7 @@ func NewURLTest(option GroupCommonOption, urlTestOption URLTestOption, emptyFall
 		disableUDP:     option.DisableUDP,
 		testUrl:        option.URL,
 		expectedStatus: option.ExpectedStatus,
-		tolerance:      urlTestOption.Tolerance,
+		tolerance:      tolerance,
 	}
 
 	return urlTest, nil

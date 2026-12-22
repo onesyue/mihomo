@@ -178,7 +178,10 @@ func (r *Resolver) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.Msg, e
 	}
 	continueFetch := false
 	defer func() {
-		if continueFetch || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		if continueFetch {
+			queryCopy := m.Copy()
+			go r.prefetchCacheEntry(queryCopy)
+		} else if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 			queryCopy := m.Copy()
 			go func() {
 				ctx, cancel := context.WithTimeout(context.Background(), resolver.DefaultDNSTimeout)
@@ -228,8 +231,21 @@ func (r *Resolver) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.Msg, e
 	return r.exchangeWithoutCache(ctx, m)
 }
 
+func (r *Resolver) prefetchCacheEntry(m *D.Msg) {
+	if r == nil || m == nil || len(m.Question) == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), resolver.DefaultDNSTimeout)
+	defer cancel()
+	_, _ = r.exchangeWithoutCacheWithRetry(ctx, m, 0)
+}
+
 // ExchangeWithoutCache a batch of dns request, and it do NOT GET from cache
 func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.Msg, err error) {
+	return r.exchangeWithoutCacheWithRetry(ctx, m, 3)
+}
+
+func (r *Resolver) exchangeWithoutCacheWithRetry(ctx context.Context, m *D.Msg, retryMax int) (msg *D.Msg, err error) {
 	q := m.Question[0]
 	r.cacheMu.Lock()
 	generation := r.cacheGeneration
@@ -237,7 +253,6 @@ func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.M
 	key := strconv.FormatUint(generation, 10) + ":" + q.String()
 
 	retryNum := 0
-	retryMax := 3
 	fn := func() (result *D.Msg, err error) {
 		ctx, cancel := context.WithTimeout(context.Background(), resolver.DefaultDNSTimeout) // reset timeout in singleflight
 		defer cancel()

@@ -7,7 +7,6 @@ import (
 	"github.com/metacubex/chi/render"
 	"github.com/metacubex/http"
 	"github.com/metacubex/mihomo/component/recoveryprobe"
-	"github.com/metacubex/mihomo/component/resolver"
 	"github.com/metacubex/mihomo/tunnel"
 	"github.com/metacubex/mihomo/tunnel/statistic"
 )
@@ -42,6 +41,7 @@ func SetYueLinkRecoveryReady(ready func() bool) {
 // expose identical routes without overlay divergence.
 func RegisterYueLinkRoutes(r chi.Router) {
 	r.Post("/yuelink/recovery/probe", yueLinkRecoveryEngine.ServeHTTP)
+	r.Post("/yuelink/recovery/quic-dns-reset", postYueLinkQuicDNSReset)
 	r.Post("/yuelink/network/changed", postYueLinkNetworkChanged)
 	r.Get("/yuelink/diagnostics", getYueLinkDiagnostics)
 }
@@ -63,14 +63,20 @@ func getYueLinkDiagnostics(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func postYueLinkQuicDNSReset(w http.ResponseWriter, r *http.Request) {
+	tunnel.ResetOutboundTransportsAndDNS()
+	if isYueLinkRecoveryReady() {
+		go tunnel.PreWarmActiveOutbounds()
+	}
+	render.NoContent(w, r)
+}
+
 func postYueLinkNetworkChanged(w http.ResponseWriter, r *http.Request) {
 	statistic.DefaultManager.Range(func(c statistic.Tracker) bool {
 		_ = c.Close()
 		return true
 	})
-	tunnel.ResetOutboundTransports()
-	resolver.ClearCache()
-	resolver.ResetConnection()
+	tunnel.ResetOutboundTransportsAndDNS()
 	if isYueLinkRecoveryReady() {
 		go tunnel.PreWarmActiveOutbounds()
 	}

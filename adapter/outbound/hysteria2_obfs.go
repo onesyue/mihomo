@@ -59,15 +59,10 @@ var hy2DeadPathTimeout = 15 * time.Second
 // UDP local source-port rebinding (and optional remote port-hopping) across all
 // Hysteria2 sessions (strictly < hy2DeadPathTimeout).
 const (
-	hy2ReactiveHopThreshold = 1200 * time.Millisecond
-	hy2ReactiveHopCooldown  = 2000 * time.Millisecond
-
-	// hy2TrafficHopBytesThreshold and hy2TrafficHopMinInterval govern preventive
-	// zero-drop UDP source-port rotation on long-lived high-volume Hysteria2
-	// sessions to evade ISP per-5-tuple UDP QoS throttling.
-	hy2TrafficHopBytesThreshold uint64 = 512 << 20
-	hy2TrafficHopMinInterval           = 45 * time.Second
-	hy2RebindSocketTimeout             = 1500 * time.Millisecond
+	hy2ReactiveHopThreshold      = 2500 * time.Millisecond
+	hy2ReactiveHopSRTTMultiplier = 6
+	hy2ReactiveHopCooldown       = 5000 * time.Millisecond
+	hy2RebindSocketTimeout       = 1500 * time.Millisecond
 )
 
 var errHY2DeadPath = errors.New("hysteria2: dead path evicted")
@@ -131,6 +126,16 @@ func unwrapHY2RawPacketConn(pc net.PacketConn) net.PacketConn {
 				pc = v.PacketConn
 				continue
 			}
+		case *hy2NotifyPacketConn:
+			if v.PacketConn != nil && v.PacketConn != pc {
+				pc = v.PacketConn
+				continue
+			}
+		case *hy2NotifyOOBPacketConn:
+			if v.hy2OOBUDPConn != nil && v.hy2OOBUDPConn != pc {
+				pc = v.hy2OOBUDPConn
+				continue
+			}
 		}
 		if u, ok := pc.(interface{ Upstream() any }); ok {
 			if inner, ok := u.Upstream().(net.PacketConn); ok && inner != nil && inner != pc {
@@ -167,8 +172,93 @@ type udpSocketControlConn interface {
 	SyscallConn() (syscall.RawConn, error)
 }
 
+type hy2NotifyPacketConn struct {
+	net.PacketConn
+	owner *Hysteria2
+}
+
+func (c *hy2NotifyPacketConn) Upstream() any {
+	return c.PacketConn
+}
+
+func (c *hy2NotifyPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	n, err := c.PacketConn.WriteTo(p, addr)
+	if err == nil && c.owner != nil {
+		c.owner.notifyOutboundPacketSent()
+	}
+	return n, err
+}
+
+type hy2OOBUDPConn interface {
+	quic.OOBCapablePacketConn
+	net.Conn
+}
+
+type hy2NotifyOOBPacketConn struct {
+	hy2OOBUDPConn
+	owner *Hysteria2
+	udp   udpSocketControlConn
+}
+
+var _ net.Conn = (*hy2NotifyOOBPacketConn)(nil)
+var _ quic.OOBCapablePacketConn = (*hy2NotifyOOBPacketConn)(nil)
+
+func (c *hy2NotifyOOBPacketConn) Upstream() any {
+	return c.hy2OOBUDPConn
+}
+
+func (c *hy2NotifyOOBPacketConn) SetWriteBuffer(bytes int) error {
+	if c.udp != nil {
+		return c.udp.SetWriteBuffer(bytes)
+	}
+	return nil
+}
+
+func (c *hy2NotifyOOBPacketConn) Write(p []byte) (int, error) {
+	n, err := c.hy2OOBUDPConn.Write(p)
+	if err == nil && c.owner != nil {
+		c.owner.notifyOutboundPacketSent()
+	}
+	return n, err
+}
+
+func (c *hy2NotifyOOBPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	n, err := c.hy2OOBUDPConn.WriteTo(p, addr)
+	if err == nil && c.owner != nil {
+		c.owner.notifyOutboundPacketSent()
+	}
+	return n, err
+}
+
+func (c *hy2NotifyOOBPacketConn) WriteMsgUDP(b, oob []byte, addr *net.UDPAddr) (int, int, error) {
+	n, oobn, err := c.hy2OOBUDPConn.WriteMsgUDP(b, oob, addr)
+	if err == nil && c.owner != nil {
+		c.owner.notifyOutboundPacketSent()
+	}
+	return n, oobn, err
+}
+
+func wrapPlainHY2NotifyPacketConn(pc net.PacketConn, owner *Hysteria2) net.PacketConn {
+	if pc == nil || owner == nil {
+		return pc
+	}
+	if oob, ok := pc.(hy2OOBUDPConn); ok {
+		udp, _ := unwrapHY2RawPacketConn(pc).(udpSocketControlConn)
+		return &hy2NotifyOOBPacketConn{
+			hy2OOBUDPConn: oob,
+			owner:         owner,
+			udp:           udp,
+		}
+	}
+	return &hy2NotifyPacketConn{
+		PacketConn: pc,
+		owner:      owner,
+	}
+}
+
 type salamanderPacketConn struct {
 	net.PacketConn
+	owner  *Hysteria2
 	pskLen int
 
 	readMu       sync.Mutex
@@ -205,6 +295,10 @@ func (c *salamanderPacketConnUDP) LocalAddr() net.Addr {
 }
 
 func wrapSalamanderPacketConn(pc net.PacketConn, password []byte) net.PacketConn {
+	return wrapSalamanderPacketConnForOwner(pc, password, nil)
+}
+
+func wrapSalamanderPacketConnForOwner(pc net.PacketConn, password []byte, owner *Hysteria2) net.PacketConn {
 	readKeyInput := make([]byte, len(password)+salamanderSaltLen)
 	copy(readKeyInput, password)
 	writeKeyInput := make([]byte, len(password)+salamanderSaltLen)
@@ -212,6 +306,7 @@ func wrapSalamanderPacketConn(pc net.PacketConn, password []byte) net.PacketConn
 
 	base := &salamanderPacketConn{
 		PacketConn:    pc,
+		owner:         owner,
 		pskLen:        len(password),
 		readKeyInput:  readKeyInput,
 		writeKeyInput: writeKeyInput,
@@ -279,6 +374,9 @@ func (s *salamanderPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	if s.owner != nil {
+		s.owner.notifyOutboundPacketSent()
+	}
 	return len(p), nil
 }
 
@@ -336,6 +434,10 @@ func (c *geckoPacketConnUDP) LocalAddr() net.Addr {
 }
 
 func wrapGeckoPacketConn(pc net.PacketConn, password []byte, minPacketSize, maxPacketSize int) net.PacketConn {
+	return wrapGeckoPacketConnForOwner(pc, password, minPacketSize, maxPacketSize, nil)
+}
+
+func wrapGeckoPacketConnForOwner(pc net.PacketConn, password []byte, minPacketSize, maxPacketSize int, owner *Hysteria2) net.PacketConn {
 	minPkt, maxPkt, err := normalizeGeckoPacketSizes(minPacketSize, maxPacketSize)
 	if err != nil {
 		minPkt = geckoDefaultMinPacketSize
@@ -351,6 +453,7 @@ func wrapGeckoPacketConn(pc net.PacketConn, password []byte, minPacketSize, maxP
 		PacketConn: pc,
 		salamander: salamanderPacketConn{
 			PacketConn:    pc,
+			owner:         owner,
 			pskLen:        len(password),
 			readKeyInput:  readKeyInput,
 			writeKeyInput: writeKeyInput,
@@ -637,7 +740,7 @@ func (s *hy2HandshakeStreamConn) HandshakeOnFirstRead() bool {
 func (s *hy2HandshakeStreamConn) nextReadCheckDelay(unanswered time.Duration) time.Duration {
 	wait := s.threshold - unanswered
 	if s.owner != nil && s.owner.canReactivePortHop() {
-		if hopWait := s.owner.nextReactiveHopDelay(unanswered); hopWait > 0 && hopWait < wait {
+		if hopWait := s.owner.nextReactiveHopDelay(s.qc, unanswered); hopWait > 0 && hopWait < wait {
 			wait = hopWait
 		}
 	}
@@ -649,11 +752,7 @@ func (s *hy2HandshakeStreamConn) nextReadCheckDelay(unanswered time.Duration) ti
 
 func (s *hy2HandshakeStreamConn) Read(p []byte) (int, error) {
 	if s.firstReadDone.Load() {
-		n, err := s.Conn.Read(p)
-		if n > 0 && s.owner != nil {
-			s.owner.recordSessionTraffic(s.qc, uint64(n))
-		}
-		return n, err
+		return s.Conn.Read(p)
 	}
 
 	if s.qc != nil && s.threshold > 0 && s.qc.Context().Err() == nil {
@@ -712,9 +811,6 @@ func (s *hy2HandshakeStreamConn) Read(p []byte) (int, error) {
 
 	n, err := s.Conn.Read(p)
 	s.firstReadDone.Store(true)
-	if n > 0 && s.owner != nil {
-		s.owner.recordSessionTraffic(s.qc, uint64(n))
-	}
 	if s.qc != nil && s.threshold > 0 && err != nil && s.qc.UnansweredAckElicitingDuration() >= s.threshold {
 		s.evicted.Store(true)
 		if s.owner != nil {
@@ -723,48 +819,6 @@ func (s *hy2HandshakeStreamConn) Read(p []byte) (int, error) {
 	}
 	if n == 0 && s.evicted.Load() && (err == nil || errors.Is(err, io.EOF)) {
 		err = errHY2DeadPath
-	}
-	return n, err
-}
-
-func (s *hy2HandshakeStreamConn) Write(p []byte) (int, error) {
-	n, err := s.Conn.Write(p)
-	if n > 0 && s.owner != nil {
-		s.owner.recordSessionTraffic(s.qc, uint64(n))
-	}
-	return n, err
-}
-
-type hy2SessionPacketConn struct {
-	net.PacketConn
-	owner *Hysteria2
-	qc    *quic.Conn
-}
-
-func newHY2SessionPacketConn(pc net.PacketConn, owner *Hysteria2, qc *quic.Conn) net.PacketConn {
-	return &hy2SessionPacketConn{
-		PacketConn: pc,
-		owner:      owner,
-		qc:         qc,
-	}
-}
-
-func (c *hy2SessionPacketConn) Upstream() any {
-	return c.PacketConn
-}
-
-func (c *hy2SessionPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
-	n, addr, err := c.PacketConn.ReadFrom(p)
-	if n > 0 && c.owner != nil {
-		c.owner.recordSessionTraffic(c.qc, uint64(n))
-	}
-	return n, addr, err
-}
-
-func (c *hy2SessionPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
-	n, err := c.PacketConn.WriteTo(p, addr)
-	if n > 0 && c.owner != nil {
-		c.owner.recordSessionTraffic(c.qc, uint64(n))
 	}
 	return n, err
 }
