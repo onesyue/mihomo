@@ -39,6 +39,8 @@ type GroupBase struct {
 	getProxiesMutex  sync.Mutex
 	providerVersions []uint32
 	providerProxies  []C.Proxy
+
+	breaker passiveCircuitBreaker
 }
 
 type GroupBaseOption struct {
@@ -245,6 +247,7 @@ func (gb *GroupBase) URLTest(ctx context.Context, url string, expectedStatus uti
 		go func() {
 			delay, err := proxy.URLTest(ctx, url, expectedStatus)
 			if err == nil {
+				gb.breaker.recordSuccess(proxy)
 				lock.Lock()
 				mp[proxy.Name()] = delay
 				lock.Unlock()

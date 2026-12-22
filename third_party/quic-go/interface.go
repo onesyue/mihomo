@@ -3,10 +3,11 @@ package quic
 import (
 	"context"
 	"errors"
-	"github.com/metacubex/tls"
-	"golang.org/x/exp/slices"
 	"net"
 	"time"
+
+	"github.com/metacubex/tls"
+	"golang.org/x/exp/slices"
 
 	"github.com/metacubex/quic-go/internal/handshake"
 	"github.com/metacubex/quic-go/internal/protocol"
@@ -96,6 +97,12 @@ type ConnectionIDGenerator interface {
 	// Implementations must return constant-length Connection IDs with lengths between 0 and 20 bytes.
 	// A length of 0 can only be used when an endpoint doesn't need to multiplex connections during migration.
 	ConnectionIDLen() int
+}
+
+// LocalTransportRebinder is implemented by client QUIC connections that support
+// hot-swapping their local UDP [Transport] in place without dropping streams.
+type LocalTransportRebinder interface {
+	RebindLocalTransport(newTr *Transport, preserveCongestion bool) error
 }
 
 // Config contains all configuration data needed for a QUIC server or client.

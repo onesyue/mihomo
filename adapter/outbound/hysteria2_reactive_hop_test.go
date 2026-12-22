@@ -187,9 +187,9 @@ func TestPickDifferentHY2PortAndDeduplication(t *testing.T) {
 }
 
 func TestHY2ReactivePortHoppingZeroDropAt2500msWithoutClosingQUICOrLeakingGoroutines(t *testing.T) {
-	// Assert exact production thresholds remain intact: 2.5s hop, 1.5s cooldown < 15s dead-path eviction.
-	require.Equal(t, 2500*time.Millisecond, hy2ReactiveHopThreshold)
-	require.Equal(t, 1500*time.Millisecond, hy2ReactiveHopCooldown)
+	// Assert exact production thresholds remain intact: 1.2s hop, 2.0s cooldown < 15s dead-path eviction.
+	require.Equal(t, 1200*time.Millisecond, hy2ReactiveHopThreshold)
+	require.Equal(t, 2000*time.Millisecond, hy2ReactiveHopCooldown)
 	require.Equal(t, 15*time.Second, hy2DeadPathTimeout)
 
 	echoLn, err := net.Listen("tcp4", "127.0.0.1:0")
@@ -327,8 +327,8 @@ func TestHY2ReactivePortHoppingZeroDropAt2500msWithoutClosingQUICOrLeakingGorout
 	}
 	elapsed := time.Since(start)
 
-	// Must hop reactively around 2.5s + PTO (strictly >= 2.4s and well below 15s dead-path eviction / 60s hopLoop).
-	require.GreaterOrEqual(t, elapsed, 2400*time.Millisecond)
+	// Must hop reactively around 1.2s + PTO (strictly >= 1.1s and well below 15s dead-path eviction / 60s hopLoop).
+	require.GreaterOrEqual(t, elapsed, 1100*time.Millisecond)
 	require.Less(t, elapsed, 11*time.Second)
 
 	qcAfter := out.activeQuicConn.Load()
@@ -339,6 +339,11 @@ func TestHY2ReactivePortHoppingZeroDropAt2500msWithoutClosingQUICOrLeakingGorout
 	require.Contains(t, relay.ports, uint16(hoppedPort))
 	require.Greater(t, relay.PortRxPackets(hoppedPort), int64(0), "packets must flow over the new port")
 
+	relay.mu.Lock()
+	relaySessions := len(relay.clients)
+	relay.mu.Unlock()
+	require.GreaterOrEqual(t, relaySessions, 2, "RebindLocalTransport must rotate client UDP source port")
+
 	// 3) Close streams and outbound, verifying background watcher exits on qc.Context().Done() with zero leaks.
 	_ = streamA.Close()
 	_ = streamB.Close()
@@ -346,7 +351,7 @@ func TestHY2ReactivePortHoppingZeroDropAt2500msWithoutClosingQUICOrLeakingGorout
 	require.Error(t, qcBefore.Context().Err())
 
 	require.Eventually(t, func() bool {
-		return runtime.NumGoroutine() <= baselineGoroutines+2
+		return runtime.NumGoroutine() <= baselineGoroutines+relaySessions+1
 	}, 2*time.Second, 20*time.Millisecond, "reactive port-hop watcher must exit cleanly without leaking goroutines")
 }
 
@@ -542,4 +547,351 @@ func TestHY2DeadPathEvictionPropagatesHandshakeCallbackFailure(t *testing.T) {
 	require.Equal(t, int32(1), cbCalls.Load())
 	storedErr, ok := cbErr.Load().(error)
 	require.True(t, ok && storedErr != nil, "evictQUICConn failure must propagate non-nil error to handshake callback")
+}
+
+type singlePortSourceFilterRelay struct {
+	front *net.UDPConn
+	dest  *net.UDPAddr
+
+	mu           sync.Mutex
+	blockedPorts map[int]bool
+	seenPorts    []int
+	clients      map[int]*net.UDPConn
+	wg           sync.WaitGroup
+}
+
+func newSinglePortSourceFilterRelay(t *testing.T, dest *net.UDPAddr) *singlePortSourceFilterRelay {
+	t.Helper()
+	front, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	require.NoError(t, err)
+	r := &singlePortSourceFilterRelay{
+		front:        front,
+		dest:         dest,
+		blockedPorts: make(map[int]bool),
+		clients:      make(map[int]*net.UDPConn),
+	}
+	r.wg.Add(1)
+	go r.loop()
+	t.Cleanup(func() {
+		_ = front.Close()
+		r.mu.Lock()
+		for _, back := range r.clients {
+			_ = back.Close()
+		}
+		r.mu.Unlock()
+		r.wg.Wait()
+	})
+	return r
+}
+
+func (r *singlePortSourceFilterRelay) Port() int {
+	return r.front.LocalAddr().(*net.UDPAddr).Port
+}
+
+func (r *singlePortSourceFilterRelay) BlockClientSourcePort(srcPort int, blocked bool) {
+	r.mu.Lock()
+	r.blockedPorts[srcPort] = blocked
+	r.mu.Unlock()
+}
+
+func (r *singlePortSourceFilterRelay) SeenClientPorts() []int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]int(nil), r.seenPorts...)
+}
+
+func (r *singlePortSourceFilterRelay) loop() {
+	defer r.wg.Done()
+	buf := make([]byte, 65535)
+	for {
+		n, src, err := r.front.ReadFromUDP(buf)
+		if err != nil {
+			return
+		}
+		r.mu.Lock()
+		if r.blockedPorts[src.Port] {
+			r.mu.Unlock()
+			continue
+		}
+		back, exists := r.clients[src.Port]
+		if !exists {
+			var dialErr error
+			back, dialErr = net.DialUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)}, r.dest)
+			if dialErr != nil {
+				r.mu.Unlock()
+				continue
+			}
+			r.clients[src.Port] = back
+			r.seenPorts = append(r.seenPorts, src.Port)
+			clientAddr := *src
+			r.wg.Add(1)
+			go func(clientPort int, dst net.UDPAddr, b *net.UDPConn) {
+				defer r.wg.Done()
+				rbuf := make([]byte, 65535)
+				for {
+					rn, rerr := b.Read(rbuf)
+					if rerr != nil {
+						return
+					}
+					r.mu.Lock()
+					blocked := r.blockedPorts[clientPort]
+					r.mu.Unlock()
+					if blocked {
+						continue
+					}
+					_, _ = r.front.WriteToUDP(rbuf[:rn], &dst)
+				}
+			}(src.Port, clientAddr, back)
+		}
+		r.mu.Unlock()
+		_, _ = back.Write(buf[:n])
+	}
+}
+
+func TestHY2SinglePort1200msRebindLocalTransportZeroDropRecovery(t *testing.T) {
+	echoLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer echoLn.Close()
+	go func() {
+		for {
+			c, err := echoLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.Copy(conn, conn)
+			}(c)
+		}
+	}()
+	echoAddr := netip.MustParseAddrPort(echoLn.Addr().String())
+
+	cert := generateSelfSignedTLS(t)
+	srvUDP, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	require.NoError(t, err)
+	defer srvUDP.Close()
+
+	svc, err := hysteria2.NewService[string](hysteria2.ServiceOptions{
+		Context:   context.Background(),
+		Logger:    log.SingLogger,
+		TLSConfig: &tls.Config{Certificates: []tls.Certificate{cert}},
+		QUICConfig: &quic.Config{
+			InitialPacketSize:       1350,
+			DisablePathMTUDiscovery: true,
+			MaxIdleTimeout:          60 * time.Second,
+		},
+		SalamanderPassword: "salamander-rebind-key",
+		UDPTimeout:         30 * time.Second,
+		Handler:            localEchoHY2Handler{},
+		UdpMTU:             defaultHY2UDPMTU,
+	})
+	require.NoError(t, err)
+	svc.UpdateUsers([]string{"u1"}, []string{"pass-secret"})
+	require.NoError(t, svc.Start(srvUDP))
+	defer svc.Close()
+
+	relay := newSinglePortSourceFilterRelay(t, srvUDP.LocalAddr().(*net.UDPAddr))
+
+	// Single-port HY2 node (Ports == "", len(serverPorts) == 0) with Salamander obfs.
+	out, err := NewHysteria2(Hysteria2Option{
+		Name:           "hy2-single-port-443-rebind",
+		Server:         "127.0.0.1",
+		Port:           relay.Port(),
+		Password:       "pass-secret",
+		Obfs:           "salamander",
+		ObfsPassword:   "salamander-rebind-key",
+		SkipCertVerify: true,
+		SNI:            "localhost",
+	})
+	require.NoError(t, err)
+	defer out.Close()
+	require.Empty(t, out.serverPorts)
+	require.True(t, out.canReactivePortHop(), "single-port HY2 node must enable local source-port reactive hop")
+
+	hopsBefore := Hy2PortHops()
+	meta := &C.Metadata{NetWork: C.TCP, DstIP: echoAddr.Addr(), DstPort: echoAddr.Port()}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	streamA, err := out.DialContext(ctx, meta)
+	require.NoError(t, err)
+	defer streamA.Close()
+
+	const warm = "single-port-stream-a-warm"
+	_, err = streamA.Write([]byte(warm))
+	require.NoError(t, err)
+	warmBuf := make([]byte, len(warm))
+	_, err = io.ReadFull(streamA, warmBuf)
+	require.NoError(t, err)
+	require.Equal(t, warm, string(warmBuf))
+
+	seenBefore := relay.SeenClientPorts()
+	require.Len(t, seenBefore, 1)
+	initialClientSrcPort := seenBefore[0]
+	qcBefore := out.activeQuicConn.Load()
+	require.NotNil(t, qcBefore)
+
+	// Simulate ISP/GFW 5-tuple UDP blackhole on the single server port by blocking
+	// ONLY the client's initial ephemeral UDP source port.
+	relay.BlockClientSourcePort(initialClientSrcPort, true)
+
+	streamB, err := out.DialContext(ctx, meta)
+	require.NoError(t, err)
+	defer streamB.Close()
+
+	start := time.Now()
+	const payloadA = "single-port-mid-stream-survives-rebind!"
+	const payloadB = "single-port-new-stream-survives-rebind!"
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 2)
+	for _, item := range []struct {
+		conn net.Conn
+		msg  string
+	}{{streamA, payloadA}, {streamB, payloadB}} {
+		wg.Add(1)
+		go func(c net.Conn, msg string) {
+			defer wg.Done()
+			if _, werr := c.Write([]byte(msg)); werr != nil {
+				errCh <- werr
+				return
+			}
+			buf := make([]byte, len(msg))
+			if _, rerr := io.ReadFull(c, buf); rerr != nil {
+				errCh <- rerr
+				return
+			}
+			if string(buf) != msg {
+				errCh <- fmt.Errorf("echo mismatch: %q != %q", string(buf), msg)
+			}
+		}(item.conn, item.msg)
+	}
+	wg.Wait()
+	close(errCh)
+	for streamErr := range errCh {
+		require.NoError(t, streamErr)
+	}
+	elapsed := time.Since(start)
+
+	require.GreaterOrEqual(t, elapsed, 1100*time.Millisecond)
+	require.Less(t, elapsed, 8*time.Second)
+
+	qcAfter := out.activeQuicConn.Load()
+	require.Same(t, qcBefore, qcAfter, "single-port RebindLocalTransport must keep *quic.Conn alive with zero stream drops")
+	seenAfter := relay.SeenClientPorts()
+	require.GreaterOrEqual(t, len(seenAfter), 2, "client must emit 1-RTT packets from a new local ephemeral UDP port")
+	require.NotEqual(t, initialClientSrcPort, seenAfter[len(seenAfter)-1])
+	require.Greater(t, Hy2PortHops(), hopsBefore, "Hy2PortHops atomic counter must increment")
+}
+
+func TestHY2TrafficDrivenPreventiveSourcePortRotationAndSafeRetry(t *testing.T) {
+	require.Equal(t, uint64(512<<20), hy2TrafficHopBytesThreshold)
+	require.Equal(t, 45*time.Second, hy2TrafficHopMinInterval)
+
+	echoLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer echoLn.Close()
+	go func() {
+		for {
+			c, err := echoLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.Copy(conn, conn)
+			}(c)
+		}
+	}()
+	echoAddr := netip.MustParseAddrPort(echoLn.Addr().String())
+
+	cert := generateSelfSignedTLS(t)
+	srvUDP, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	require.NoError(t, err)
+	defer srvUDP.Close()
+
+	svc, err := hysteria2.NewService[string](hysteria2.ServiceOptions{
+		Context:   context.Background(),
+		Logger:    log.SingLogger,
+		TLSConfig: &tls.Config{Certificates: []tls.Certificate{cert}},
+		QUICConfig: &quic.Config{
+			InitialPacketSize:       1350,
+			DisablePathMTUDiscovery: true,
+			MaxIdleTimeout:          60 * time.Second,
+		},
+		UDPTimeout: 30 * time.Second,
+		Handler:    localEchoHY2Handler{},
+		UdpMTU:     defaultHY2UDPMTU,
+	})
+	require.NoError(t, err)
+	svc.UpdateUsers([]string{"u1"}, []string{"pass-secret"})
+	require.NoError(t, svc.Start(srvUDP))
+	defer svc.Close()
+
+	relay := newSinglePortSourceFilterRelay(t, srvUDP.LocalAddr().(*net.UDPAddr))
+
+	out, err := NewHysteria2(Hysteria2Option{
+		Name:           "hy2-traffic-qos-rotate",
+		Server:         "127.0.0.1",
+		Port:           relay.Port(),
+		Password:       "pass-secret",
+		SkipCertVerify: true,
+		SNI:            "localhost",
+	})
+	require.NoError(t, err)
+	defer out.Close()
+
+	// Verify SupportsSafeDialRetry contract on Hysteria2 and chained options.
+	require.True(t, out.SupportsSafeDialRetry())
+	autoWrapped := NewAutoCloseProxyAdapter(out)
+	t.Cleanup(func() { runtime.KeepAlive(autoWrapped) })
+	require.True(t, autoWrapped.(C.SafeDialRetryer).SupportsSafeDialRetry())
+	chainedCopy := *out.option
+	chainedCopy.DialerProxy = "upstream-chain"
+	require.False(t, (&Hysteria2{option: &chainedCopy}).SupportsSafeDialRetry())
+
+	out.trafficHopBytes = 32 * 1024
+	out.trafficHopMinInterval = 60 * time.Millisecond
+
+	hopsBefore := Hy2PortHops()
+	meta := &C.Metadata{NetWork: C.TCP, DstIP: echoAddr.Addr(), DstPort: echoAddr.Port()}
+	stream, err := out.DialContext(context.Background(), meta)
+	require.NoError(t, err)
+	defer stream.Close()
+
+	small := []byte("small-warmup")
+	_, err = stream.Write(small)
+	require.NoError(t, err)
+	smallEcho := make([]byte, len(small))
+	_, err = io.ReadFull(stream, smallEcho)
+	require.NoError(t, err)
+	require.Len(t, relay.SeenClientPorts(), 1)
+
+	// Wait past min-interval, then transfer >= 32 KiB on the live stream so
+	// preventive anti-QoS rotation triggers mid-transfer with zero drop.
+	time.Sleep(80 * time.Millisecond)
+
+	chunk := make([]byte, 24*1024)
+	for i := range chunk {
+		chunk[i] = byte(i)
+	}
+	echoBuf := make([]byte, len(chunk))
+	for range 2 {
+		_, err = stream.Write(chunk)
+		require.NoError(t, err)
+		_, err = io.ReadFull(stream, echoBuf)
+		require.NoError(t, err)
+		require.Equal(t, chunk, echoBuf)
+	}
+
+	require.Eventually(t, func() bool {
+		return len(relay.SeenClientPorts()) >= 2 && Hy2PortHops() > hopsBefore
+	}, 2*time.Second, 15*time.Millisecond, "traffic threshold + min interval must rotate local UDP source port with zero stream drop")
+
+	// Verify the same stream continues transferring data seamlessly after source-port rotation.
+	_, err = stream.Write(small)
+	require.NoError(t, err)
+	_, err = io.ReadFull(stream, smallEcho)
+	require.NoError(t, err)
+	require.Equal(t, small, smallEcho)
 }

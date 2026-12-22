@@ -2,11 +2,22 @@ package provider
 
 import (
 	"net/netip"
+	"sync/atomic"
 
 	C "github.com/metacubex/mihomo/constant"
 	P "github.com/metacubex/mihomo/constant/provider"
 	"github.com/metacubex/mihomo/rules/common"
 )
+
+type versionedRuleProviderTunnel interface {
+	RuleProvidersVersion() uint64
+}
+
+type cachedRuleProvider struct {
+	provider     P.RuleProvider
+	tunnelEpoch  uint64
+	providersVer uint64
+}
 
 type RuleSet struct {
 	common.Base
@@ -14,6 +25,7 @@ type RuleSet struct {
 	adapter          string
 	isSrc            bool
 	noResolveIP      bool
+	cached           atomic.Pointer[cachedRuleProvider]
 }
 
 func (rs *RuleSet) RuleType() C.RuleType {
@@ -60,7 +72,30 @@ func (rs *RuleSet) ProviderNames() []string {
 }
 
 func (rs *RuleSet) getProvider() (P.RuleProvider, bool) {
-	pp, ok := tunnel.RuleProviders()[rs.ruleProviderName]
+	t := currentTunnel()
+	if t == nil {
+		return nil, false
+	}
+	epoch := tunnelBindingEpoch.Load()
+	var ver uint64
+	if vt, ok := t.(versionedRuleProviderTunnel); ok {
+		ver = vt.RuleProvidersVersion()
+	}
+	if c := rs.cached.Load(); c != nil && c.tunnelEpoch == epoch && c.providersVer == ver {
+		return c.provider, true
+	}
+	providers := t.RuleProviders()
+	if providers == nil {
+		return nil, false
+	}
+	pp, ok := providers[rs.ruleProviderName]
+	if ok && pp != nil {
+		rs.cached.Store(&cachedRuleProvider{
+			provider:     pp,
+			tunnelEpoch:  epoch,
+			providersVer: ver,
+		})
+	}
 	return pp, ok
 }
 

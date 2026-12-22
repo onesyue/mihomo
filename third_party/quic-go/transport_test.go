@@ -4,13 +4,14 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"github.com/metacubex/tls"
 	"math"
 	"net"
 	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/metacubex/tls"
 
 	"github.com/metacubex/quic-go/internal/protocol"
 	"github.com/metacubex/quic-go/internal/qerr"
@@ -143,7 +144,7 @@ func TestTransportAndDialConcurrentClose(t *testing.T) {
 	go func() { errChan <- tr.Close() }()
 	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 	defer cancel()
-	_, err := tr.Dial(ctx, server.LocalAddr(), &tls.Config{}, nil)
+	_, err := tr.Dial(ctx, server.LocalAddr(), &tls.Config{InsecureSkipVerify: true}, nil)
 	require.Error(t, err)
 	require.ErrorIs(t, err, ErrTransportClosed)
 	require.NotErrorIs(t, err, context.DeadlineExceeded)

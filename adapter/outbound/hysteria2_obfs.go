@@ -56,10 +56,18 @@ const (
 var hy2DeadPathTimeout = 15 * time.Second
 
 // hy2ReactiveHopThreshold and hy2ReactiveHopCooldown govern zero-drop reactive
-// UDP port-hopping when len(serverPorts) > 1 (strictly < hy2DeadPathTimeout).
+// UDP local source-port rebinding (and optional remote port-hopping) across all
+// Hysteria2 sessions (strictly < hy2DeadPathTimeout).
 const (
-	hy2ReactiveHopThreshold = 2500 * time.Millisecond
-	hy2ReactiveHopCooldown  = 1500 * time.Millisecond
+	hy2ReactiveHopThreshold = 1200 * time.Millisecond
+	hy2ReactiveHopCooldown  = 2000 * time.Millisecond
+
+	// hy2TrafficHopBytesThreshold and hy2TrafficHopMinInterval govern preventive
+	// zero-drop UDP source-port rotation on long-lived high-volume Hysteria2
+	// sessions to evade ISP per-5-tuple UDP QoS throttling.
+	hy2TrafficHopBytesThreshold uint64 = 512 << 20
+	hy2TrafficHopMinInterval           = 45 * time.Second
+	hy2RebindSocketTimeout             = 1500 * time.Millisecond
 )
 
 var errHY2DeadPath = errors.New("hysteria2: dead path evicted")
@@ -641,7 +649,11 @@ func (s *hy2HandshakeStreamConn) nextReadCheckDelay(unanswered time.Duration) ti
 
 func (s *hy2HandshakeStreamConn) Read(p []byte) (int, error) {
 	if s.firstReadDone.Load() {
-		return s.Conn.Read(p)
+		n, err := s.Conn.Read(p)
+		if n > 0 && s.owner != nil {
+			s.owner.recordSessionTraffic(s.qc, uint64(n))
+		}
+		return n, err
 	}
 
 	if s.qc != nil && s.threshold > 0 && s.qc.Context().Err() == nil {
@@ -700,6 +712,9 @@ func (s *hy2HandshakeStreamConn) Read(p []byte) (int, error) {
 
 	n, err := s.Conn.Read(p)
 	s.firstReadDone.Store(true)
+	if n > 0 && s.owner != nil {
+		s.owner.recordSessionTraffic(s.qc, uint64(n))
+	}
 	if s.qc != nil && s.threshold > 0 && err != nil && s.qc.UnansweredAckElicitingDuration() >= s.threshold {
 		s.evicted.Store(true)
 		if s.owner != nil {
@@ -708,6 +723,48 @@ func (s *hy2HandshakeStreamConn) Read(p []byte) (int, error) {
 	}
 	if n == 0 && s.evicted.Load() && (err == nil || errors.Is(err, io.EOF)) {
 		err = errHY2DeadPath
+	}
+	return n, err
+}
+
+func (s *hy2HandshakeStreamConn) Write(p []byte) (int, error) {
+	n, err := s.Conn.Write(p)
+	if n > 0 && s.owner != nil {
+		s.owner.recordSessionTraffic(s.qc, uint64(n))
+	}
+	return n, err
+}
+
+type hy2SessionPacketConn struct {
+	net.PacketConn
+	owner *Hysteria2
+	qc    *quic.Conn
+}
+
+func newHY2SessionPacketConn(pc net.PacketConn, owner *Hysteria2, qc *quic.Conn) net.PacketConn {
+	return &hy2SessionPacketConn{
+		PacketConn: pc,
+		owner:      owner,
+		qc:         qc,
+	}
+}
+
+func (c *hy2SessionPacketConn) Upstream() any {
+	return c.PacketConn
+}
+
+func (c *hy2SessionPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	n, addr, err := c.PacketConn.ReadFrom(p)
+	if n > 0 && c.owner != nil {
+		c.owner.recordSessionTraffic(c.qc, uint64(n))
+	}
+	return n, addr, err
+}
+
+func (c *hy2SessionPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	n, err := c.PacketConn.WriteTo(p, addr)
+	if n > 0 && c.owner != nil {
+		c.owner.recordSessionTraffic(c.qc, uint64(n))
 	}
 	return n, err
 }

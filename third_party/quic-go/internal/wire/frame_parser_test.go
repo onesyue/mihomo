@@ -4,10 +4,11 @@ import (
 	"bytes"
 	"crypto/rand"
 	"fmt"
-	"golang.org/x/exp/slices"
 	"io"
 	"testing"
 	"time"
+
+	"golang.org/x/exp/slices"
 
 	"github.com/metacubex/quic-go/internal/protocol"
 	"github.com/metacubex/quic-go/internal/qerr"
@@ -731,6 +732,10 @@ func parseFrames(tb testing.TB, parser *FrameParser, data []byte, frames ...Fram
 }
 
 func TestFrameParserAllocs(t *testing.T) {
+	if raceEnabled {
+		t.Skip("the race detector allocates")
+	}
+
 	t.Run("STREAM", func(t *testing.T) {
 		var frames []Frame
 		for i := 0; i < 10; i++ {

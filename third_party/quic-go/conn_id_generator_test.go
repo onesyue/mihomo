@@ -1,9 +1,10 @@
 package quic
 
 import (
-	rand "github.com/metacubex/randv2"
 	"testing"
 	"time"
+
+	rand "github.com/metacubex/randv2"
 
 	"github.com/metacubex/quic-go/internal/monotime"
 	"github.com/metacubex/quic-go/internal/protocol"
@@ -347,4 +348,46 @@ func TestConnIDGeneratorAddConnRunner(t *testing.T) {
 	g.RemoveAll()
 	require.NotEmpty(t, tracker1.removed)
 	require.Equal(t, tracker1.removed, tracker2.removed)
+}
+
+func TestConnIDGeneratorRemoveConnRunner(t *testing.T) {
+	initialConnID := protocol.ParseConnectionID([]byte{1, 1, 1, 1})
+	clientDestConnID := protocol.ParseConnectionID([]byte{2, 2, 2, 2})
+
+	var removed1, removed2 []protocol.ConnectionID
+	tr1 := &packetHandlerMap{}
+	tr2 := &packetHandlerMap{}
+	g := newConnIDGenerator(
+		tr1,
+		initialConnID,
+		&clientDestConnID,
+		newStatelessResetter(&StatelessResetKey{1, 2, 3, 4}),
+		connRunnerCallbacks{
+			AddConnectionID:    func(protocol.ConnectionID) {},
+			RemoveConnectionID: func(c protocol.ConnectionID) { removed1 = append(removed1, c) },
+			ReplaceWithClosed:  func([]protocol.ConnectionID, []byte, time.Duration) {},
+		},
+		func(wire.Frame) {},
+		&protocol.DefaultConnectionIDGenerator{ConnLen: 4},
+	)
+	require.NoError(t, g.SetMaxActiveConnIDs(2))
+
+	var added2 []protocol.ConnectionID
+	g.AddConnRunner(tr2, connRunnerCallbacks{
+		AddConnectionID:    func(c protocol.ConnectionID) { added2 = append(added2, c) },
+		RemoveConnectionID: func(c protocol.ConnectionID) { removed2 = append(removed2, c) },
+		ReplaceWithClosed:  func([]protocol.ConnectionID, []byte, time.Duration) {},
+	})
+	require.Len(t, added2, 3)
+
+	g.RemoveConnRunner(tr1)
+	require.Len(t, removed1, 3)
+	require.Contains(t, removed1, initialConnID)
+	require.Contains(t, removed1, clientDestConnID)
+	require.Empty(t, removed2)
+
+	// Removing again is a no-op.
+	removed1 = nil
+	g.RemoveConnRunner(tr1)
+	require.Empty(t, removed1)
 }

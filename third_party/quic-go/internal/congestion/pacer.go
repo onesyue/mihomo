@@ -9,7 +9,7 @@ import (
 	"github.com/metacubex/quic-go/internal/utils"
 )
 
-const maxBurstSizePackets = 10
+const maxBurstSizePackets = 32
 
 // The pacer implements a token bucket pacing algorithm.
 type pacer struct {

@@ -3,6 +3,7 @@ package quic
 import (
 	"errors"
 	"net"
+	"sync/atomic"
 
 	"github.com/metacubex/quic-go/internal/protocol"
 )
@@ -27,21 +28,26 @@ type sendQueue struct {
 	closeCalled chan struct{} // runStopped when Close() is called
 	runStopped  chan struct{} // runStopped when the run loop returns
 	available   chan struct{}
-	conn        sendConn
+	conn        atomic.Pointer[sendConnHolder]
 }
 
 var _ sender = &sendQueue{}
 
-const sendQueueCapacity = 8
+const sendQueueCapacity = 32
 
 func newSendQueue(conn sendConn) sender {
-	return &sendQueue{
-		conn:        conn,
+	q := &sendQueue{
 		runStopped:  make(chan struct{}),
 		closeCalled: make(chan struct{}),
 		available:   make(chan struct{}, 1),
 		queue:       make(chan queueEntry, sendQueueCapacity),
 	}
+	q.conn.Store(&sendConnHolder{sendConn: conn})
+	return q
+}
+
+func (h *sendQueue) SetConn(conn sendConn) {
+	h.conn.Store(&sendConnHolder{sendConn: conn})
 }
 
 // Send sends out a packet. It's guaranteed to not block.
@@ -64,7 +70,7 @@ func (h *sendQueue) Send(p *packetBuffer, gsoSize uint16, ecn protocol.ECN) {
 }
 
 func (h *sendQueue) SendProbe(p *packetBuffer, addr net.Addr, info packetInfo) {
-	h.conn.WriteTo(p.Data, addr, info)
+	h.conn.Load().WriteTo(p.Data, addr, info)
 }
 
 func (h *sendQueue) WouldBlock() bool {
@@ -88,7 +94,17 @@ func (h *sendQueue) Run() error {
 			// make sure that all queued packets are actually sent out
 			shouldClose = true
 		case e := <-h.queue:
-			if err := h.conn.Write(e.buf.Data, e.gsoSize, e.ecn); err != nil {
+			holder := h.conn.Load()
+			if err := holder.Write(e.buf.Data, e.gsoSize, e.ecn); err != nil {
+				// Ignore errors from a sendConn that has already been replaced by RebindLocalTransport.
+				if h.conn.Load() != holder {
+					e.buf.Release()
+					select {
+					case h.available <- struct{}{}:
+					default:
+					}
+					continue
+				}
 				// This additional check enables:
 				// 1. Checking for "datagram too large" message from the kernel, as such,
 				// 2. Path MTU discovery,and

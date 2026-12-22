@@ -1,8 +1,9 @@
 package quic
 
 import (
-	"golang.org/x/exp/slices"
 	"sync"
+
+	"golang.org/x/exp/slices"
 
 	"github.com/metacubex/quic-go/internal/ackhandler"
 	"github.com/metacubex/quic-go/internal/monotime"
@@ -61,6 +62,17 @@ func (f *framer) HasData() bool {
 	f.controlFrameMutex.Lock()
 	defer f.controlFrameMutex.Unlock()
 	return len(f.streamsWithControlFrames) > 0 || len(f.controlFrames) > 0 || len(f.pathResponses) > 0
+}
+
+func (f *framer) HasPingQueued() bool {
+	f.controlFrameMutex.Lock()
+	defer f.controlFrameMutex.Unlock()
+	for _, cf := range f.controlFrames {
+		if _, ok := cf.(*wire.PingFrame); ok {
+			return true
+		}
+	}
+	return false
 }
 
 func (f *framer) QueueControlFrame(frame wire.Frame) {

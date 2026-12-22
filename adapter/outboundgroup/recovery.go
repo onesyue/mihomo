@@ -16,11 +16,13 @@ var errRecoveryInterrupted = errors.New("optional recovery interrupted")
 
 func recoveryInterrupted(err error) error { return fmt.Errorf("%w: %w", errRecoveryInterrupted, err) }
 
-type safeDialRetry interface{ SupportsSafeDialRetry() bool }
-
-func supportsSafeDialRetry(proxy C.Proxy) bool {
-	adapter, ok := proxy.Adapter().(safeDialRetry)
-	return ok && adapter.SupportsSafeDialRetry()
+func (s *automaticSelection) hasActiveRetryLease() bool {
+	if !s.retryEnabled {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.active(time.Now()) && s.lease != nil && s.lease.Retry
 }
 
 // dialWithRecovery never sees application payload. Returned connections leave

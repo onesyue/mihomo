@@ -2,8 +2,9 @@ package quic
 
 import (
 	"fmt"
-	"golang.org/x/exp/slices"
 	"time"
+
+	"golang.org/x/exp/slices"
 
 	"github.com/metacubex/quic-go/internal/monotime"
 	"github.com/metacubex/quic-go/internal/protocol"
@@ -209,5 +210,31 @@ func (m *connIDGenerator) AddConnRunner(runner connRunner, r connRunnerCallbacks
 	}
 	for _, connID := range m.activeSrcConnIDs {
 		r.AddConnectionID(connID)
+	}
+	for _, c := range m.connIDsToRetire {
+		r.AddConnectionID(c.connID)
+	}
+}
+
+func (m *connIDGenerator) RemoveConnRunner(runner connRunner) {
+	r, ok := m.connRunners[runner]
+	if !ok {
+		return
+	}
+	delete(m.connRunners, runner)
+	if m.initialClientDestConnID != nil {
+		r.RemoveConnectionID(*m.initialClientDestConnID)
+	}
+	for _, connID := range m.activeSrcConnIDs {
+		r.RemoveConnectionID(connID)
+	}
+	for _, c := range m.connIDsToRetire {
+		r.RemoveConnectionID(c.connID)
+	}
+}
+
+func (m *connIDGenerator) ForEachRunner(fn func(connRunner)) {
+	for runner := range m.connRunners {
+		fn(runner)
 	}
 }

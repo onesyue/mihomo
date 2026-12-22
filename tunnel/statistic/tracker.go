@@ -32,9 +32,22 @@ type TrackerInfo struct {
 	Rule          string       `json:"rule"`
 	RulePayload   string       `json:"rulePayload"`
 
+	// idStr caches UUID.String() at tracker creation so Join/Leave/ID() avoid
+	// repeated hex formatting allocations on the hot connection lifecycle path.
+	idStr string `json:"-"`
+
 	// lastActive is the UnixNano of the newest byte moved in either direction.
 	// Not serialized: the /connections API shape stays upstream-compatible.
 	lastActive atomic.Int64
+}
+
+// ID returns the pre-cached canonical UUID string when available, falling back
+// to formatting UUID for externally constructed TrackerInfo values.
+func (t *TrackerInfo) ID() string {
+	if t.idStr != "" {
+		return t.idStr
+	}
+	return t.UUID.String()
 }
 
 // touch records traffic now. One monotonic clock read per I/O call is
@@ -60,7 +73,7 @@ type tcpTracker struct {
 }
 
 func (tt *tcpTracker) ID() string {
-	return tt.UUID.String()
+	return tt.TrackerInfo.ID()
 }
 
 func (tt *tcpTracker) Info() *TrackerInfo {
@@ -142,12 +155,14 @@ func (tt *tcpTracker) Upstream() any {
 
 func NewTCPTracker(conn C.Conn, manager *Manager, metadata *C.Metadata, rule C.Rule, uploadTotal int64, downloadTotal int64, pushToManager bool) *tcpTracker {
 	metadata.RemoteDst = conn.RemoteDestination()
+	id := utils.NewUUIDV4()
 
 	t := &tcpTracker{
 		Conn:    conn,
 		manager: manager,
 		TrackerInfo: &TrackerInfo{
-			UUID:          utils.NewUUIDV4(),
+			UUID:          id,
+			idStr:         id.String(),
 			Start:         time.Now(),
 			Metadata:      metadata,
 			Chain:         conn.Chains(),
@@ -186,7 +201,7 @@ type udpTracker struct {
 }
 
 func (ut *udpTracker) ID() string {
-	return ut.UUID.String()
+	return ut.TrackerInfo.ID()
 }
 
 func (ut *udpTracker) Info() *TrackerInfo {
@@ -237,12 +252,14 @@ func (ut *udpTracker) Upstream() any {
 
 func NewUDPTracker(conn C.PacketConn, manager *Manager, metadata *C.Metadata, rule C.Rule, uploadTotal int64, downloadTotal int64, pushToManager bool) *udpTracker {
 	metadata.RemoteDst = conn.RemoteDestination()
+	id := utils.NewUUIDV4()
 
 	ut := &udpTracker{
 		PacketConn: conn,
 		manager:    manager,
 		TrackerInfo: &TrackerInfo{
-			UUID:          utils.NewUUIDV4(),
+			UUID:          id,
+			idStr:         id.String(),
 			Start:         time.Now(),
 			Metadata:      metadata,
 			Chain:         conn.Chains(),

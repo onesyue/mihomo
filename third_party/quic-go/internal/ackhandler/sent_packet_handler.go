@@ -1219,3 +1219,24 @@ func (h *sentPacketHandler) SetCongestionControl(cc congestionExt.CongestionCont
 	}
 	h.congestionMutex.Unlock()
 }
+
+// ResetCongestionForMigration resets congestion control state when migrating
+// paths with preserveCongestion == false.
+func (h *sentPacketHandler) ResetCongestionForMigration(initialMaxDatagramSize protocol.ByteCount) {
+	h.congestionMutex.Lock()
+	defer h.congestionMutex.Unlock()
+	switch h.congestion.(type) {
+	case *ccAdapter, *ccAdapterEx:
+		h.congestion.SetMaxDatagramSize(initialMaxDatagramSize)
+		h.congestion.OnRetransmissionTimeout(true)
+	default:
+		h.congestion = congestion.NewCubicSender(
+			congestion.DefaultClock{},
+			h.rttStats,
+			h.connStats,
+			initialMaxDatagramSize,
+			true, // use Reno
+			h.qlogger,
+		)
+	}
+}

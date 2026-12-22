@@ -2,8 +2,9 @@ package utils
 
 import (
 	"crypto/md5"
-	"crypto/rand"
 	"crypto/sha1"
+	"encoding/binary"
+	randv2 "math/rand/v2"
 
 	"github.com/gofrs/uuid/v5"
 )
@@ -20,11 +21,14 @@ func NewUUIDV3(ns uuid.UUID, name string) (u uuid.UUID) {
 	return u
 }
 
-// NewUUIDV4 returns a new version 4 UUID.
+// NewUUIDV4 returns a new version 4 UUID using Go's lock-free per-thread
+// ChaCha8 generator (math/rand/v2), avoiding per-connection getrandom syscalls
+// and global mutex contention on hot connection/tracker setup paths.
 //
 // Version 4 UUIDs contain 122 bits of random data.
 func NewUUIDV4() (u uuid.UUID) {
-	rand.Read(u[:])
+	binary.LittleEndian.PutUint64(u[0:8], randv2.Uint64())
+	binary.LittleEndian.PutUint64(u[8:16], randv2.Uint64())
 	u.SetVersion(uuid.V4)
 	u.SetVariant(uuid.VariantRFC9562)
 	return u

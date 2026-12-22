@@ -2,6 +2,7 @@ package quic
 
 import (
 	"fmt"
+
 	"golang.org/x/exp/slices"
 
 	"github.com/metacubex/quic-go/internal/protocol"
@@ -308,6 +309,19 @@ func (h *connIDManager) IsActiveStatelessResetToken(token protocol.StatelessRese
 		}
 	}
 	return false
+}
+
+func (h *connIDManager) ActiveStatelessResetTokens() []protocol.StatelessResetToken {
+	var tokens []protocol.StatelessResetToken
+	if h.activeStatelessResetToken != nil {
+		tokens = append(tokens, *h.activeStatelessResetToken)
+	}
+	if h.pathProbing != nil {
+		for _, entry := range h.pathProbing {
+			tokens = append(tokens, entry.StatelessResetToken)
+		}
+	}
+	return tokens
 }
 
 // Using the connIDManager after it has been closed can have disastrous effects:

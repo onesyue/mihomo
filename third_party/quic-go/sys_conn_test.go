@@ -42,7 +42,9 @@ type nonUDPSyscallPacketConn struct {
 }
 
 func (c *nonUDPSyscallPacketConn) SyscallConn() (syscall.RawConn, error) { return c.raw, nil }
-func (c *nonUDPSyscallPacketConn) LocalAddr() net.Addr                   { return &net.UnixAddr{Name: "quic-test", Net: "unixgram"} }
+func (c *nonUDPSyscallPacketConn) LocalAddr() net.Addr {
+	return &net.UnixAddr{Name: "quic-test", Net: "unixgram"}
+}
 
 func TestWrapConnNonUDPSocketDisablesDF(t *testing.T) {
 	udpConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})

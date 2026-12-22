@@ -5,14 +5,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/metacubex/tls"
-	"golang.org/x/exp/slices"
 	"io"
 	"net"
 	"reflect"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/metacubex/tls"
+	"golang.org/x/exp/slices"
 
 	"github.com/metacubex/quic-go/congestion"
 	"github.com/metacubex/quic-go/internal/ackhandler"
@@ -136,8 +137,16 @@ type Conn struct {
 	version     protocol.Version
 	config      *Config
 
-	conn      sendConn
-	sendQueue sender
+	sendConnMx sync.Mutex
+	connPtr    atomic.Pointer[sendConnHolder]
+	sendQueue  sender
+
+	activeRunner       connRunner
+	activeTransport    *Transport
+	drainingTransports []drainingTransport
+	rebindChan         chan rebindRequest
+	rebindCloseWG      sync.WaitGroup
+	hasRebound         bool
 
 	// lazily initialzed: most connections never migrate
 	pathManager         *pathManager
@@ -230,7 +239,10 @@ type Conn struct {
 	logger    utils.Logger
 }
 
-var _ streamSender = &Conn{}
+var (
+	_ streamSender           = &Conn{}
+	_ LocalTransportRebinder = &Conn{}
+)
 
 type connTestHooks struct {
 	run                     func() error
@@ -271,17 +283,18 @@ var newConnection = func(
 	s := &Conn{
 		ctx:                 ctx,
 		ctxCancel:           ctxCancel,
-		conn:                conn,
 		config:              conf,
 		handshakeDestConnID: destConnID,
 		srcConnIDLen:        srcConnID.Len(),
 		tokenGenerator:      tokenGenerator,
 		oneRTTStream:        newCryptoStream(),
 		perspective:         protocol.PerspectiveServer,
+		activeRunner:        runner,
 		qlogTrace:           qlogTrace,
 		logger:              logger,
 		version:             v,
 	}
+	s.storeSendConn(conn)
 	if qlogTrace != nil {
 		s.qlogger = qlogTrace.AddProducer()
 	}
@@ -317,7 +330,7 @@ var newConnection = func(
 		s.rttStats,
 		&s.connStats,
 		clientAddressValidated,
-		s.conn.capabilities().ECN,
+		s.sendConn().capabilities().ECN,
 		s.receivedPacketHandler.IgnorePacketsBelow,
 		s.perspective,
 		s.qlogger,
@@ -397,17 +410,21 @@ var newClientConnection = func(
 	v protocol.Version,
 ) *wrappedConn {
 	s := &Conn{
-		conn:                conn,
 		config:              conf,
 		origDestConnID:      destConnID,
 		handshakeDestConnID: destConnID,
 		srcConnIDLen:        srcConnID.Len(),
 		perspective:         protocol.PerspectiveClient,
+		activeRunner:        runner,
 		logID:               destConnID.String(),
 		logger:              logger,
 		qlogTrace:           qlogTrace,
 		versionNegotiated:   hasNegotiatedVersion,
 		version:             v,
+	}
+	s.storeSendConn(conn)
+	if phm, ok := runner.(*packetHandlerMap); ok {
+		s.activeTransport = (*Transport)(phm)
 	}
 	if qlogTrace != nil {
 		s.qlogger = qlogTrace.AddProducer()
@@ -424,8 +441,20 @@ var newClientConnection = func(
 	}
 	s.connIDManager = newConnIDManager(
 		destConnID,
-		func(token protocol.StatelessResetToken) { runner.AddResetToken(token, s) },
-		runner.RemoveResetToken,
+		func(token protocol.StatelessResetToken) {
+			if s.connIDGenerator != nil {
+				s.connIDGenerator.ForEachRunner(func(r connRunner) { r.AddResetToken(token, s) })
+			} else {
+				runner.AddResetToken(token, s)
+			}
+		},
+		func(token protocol.StatelessResetToken) {
+			if s.connIDGenerator != nil {
+				s.connIDGenerator.ForEachRunner(func(r connRunner) { r.RemoveResetToken(token) })
+			} else {
+				runner.RemoveResetToken(token)
+			}
+		},
 		s.queueControlFrame,
 	)
 	s.connIDGenerator = newConnIDGenerator(
@@ -449,7 +478,7 @@ var newClientConnection = func(
 		s.rttStats,
 		&s.connStats,
 		false, // has no effect
-		s.conn.capabilities().ECN,
+		s.sendConn().capabilities().ECN,
 		s.receivedPacketHandler.IgnorePacketsBelow,
 		s.perspective,
 		s.qlogger,
@@ -520,7 +549,8 @@ func (c *Conn) preSetup() {
 	c.largestRcvdAppData = protocol.InvalidPacketNumber
 	c.initialStream = newInitialCryptoStream(c.perspective == protocol.PerspectiveClient)
 	c.handshakeStream = newCryptoStream()
-	c.sendQueue = newSendQueue(c.conn)
+	c.sendQueue = newSendQueue(c.sendConn())
+	c.rebindChan = make(chan rebindRequest)
 	c.retransmissionQueue = newRetransmissionQueue()
 	c.frameParser = *wire.NewFrameParser(
 		c.config.EnableDatagrams,
@@ -615,6 +645,11 @@ runLoop:
 			break runLoop
 		default:
 		}
+		if err := c.drainPendingRebindRequests(); err != nil {
+			c.setCloseError(&closeError{err: err})
+			break runLoop
+		}
+		c.retireDrainedTransports(monotime.Now())
 
 		// no need to set a timer if we can send packets immediately
 		if c.pacingDeadline != deadlineSendImmediately {
@@ -667,6 +702,11 @@ runLoop:
 			case <-c.timer.C:
 			case <-c.sendingScheduled:
 			case <-sendQueueAvailable:
+			case req := <-c.rebindChan:
+				if err := c.handleRebindRequest(req, monotime.Now()); err != nil {
+					c.setCloseError(&closeError{err: err})
+					break runLoop
+				}
 			case <-c.notifyReceivedPacket:
 				wasProcessed, err := c.handlePackets()
 				if err != nil {
@@ -708,6 +748,7 @@ runLoop:
 		}
 
 		c.connIDGenerator.RemoveRetiredConnIDs(now)
+		c.retireDrainedTransports(now)
 
 		if c.perspective == protocol.PerspectiveClient {
 			pm := c.pathManagerOutgoing.Load()
@@ -751,7 +792,12 @@ runLoop:
 	closeErr := c.closeErr.Load()
 	c.cryptoStreamHandler.Close()
 	c.sendQueue.Close() // close the send queue before sending the CONNECTION_CLOSE
+	c.retireAllDrainingTransports()
 	c.handleCloseError(closeErr)
+	if c.hasRebound && c.activeTransport != nil && c.activeTransport.isSingleUse {
+		c.activeTransport.closeAndReleaseConn()
+	}
+	c.rebindCloseWG.Wait()
 	if c.qlogger != nil {
 		if e := (&errCloseForRecreating{}); !errors.As(closeErr.err, &e) {
 			c.qlogger.Close()
@@ -791,7 +837,7 @@ func (c *Conn) ConnectionState() ConnectionState {
 	}
 	c.connState.SupportsDatagrams.Local = c.config.EnableDatagrams
 	c.connState.SupportsStreamResetPartialDelivery.Local = c.config.EnableStreamResetPartialDelivery
-	c.connState.GSO = c.conn.capabilities().GSO
+	c.connState.GSO = c.sendConn().capabilities().GSO
 	return c.connState
 }
 
@@ -888,6 +934,9 @@ func (c *Conn) maybeResetTimer() {
 	}
 	// If the connection is hard-blocked, we can't even send acknowledgments,
 	// nor can we send PTO probe packets.
+	if t := c.nextRebindDrainDeadline(); !t.IsZero() && t.Before(deadline) {
+		deadline = t
+	}
 	if c.blocked == blockModeHardBlocked {
 		c.timer.Reset(monotime.Until(deadline))
 		return
@@ -926,14 +975,9 @@ func (c *Conn) switchToNewPath(tr *Transport, now monotime.Time) {
 		maxPacketSize = c.peerParams.MaxUDPPayloadSize
 	}
 	c.mtuDiscoverer.Reset(now, initialPacketSize, maxPacketSize)
-	c.conn = newSendConn(tr.conn, c.conn.RemoteAddr(), packetInfo{}, utils.DefaultLogger) // TODO: find a better way
-	c.sendQueue.Close()
-	c.sendQueue = newSendQueue(c.conn)
-	go func() {
-		if err := c.sendQueue.Run(); err != nil {
-			c.destroyImpl(err)
-		}
-	}()
+	c.swapSendConn(tr.conn)
+	c.activeRunner = (*packetHandlerMap)(tr)
+	c.activeTransport = tr
 }
 
 func (c *Conn) handleHandshakeComplete(now monotime.Time) error {
@@ -975,7 +1019,7 @@ func (c *Conn) handleHandshakeComplete(now monotime.Time) error {
 			}
 		}
 	}
-	token, err := c.tokenGenerator.NewToken(c.conn.RemoteAddr(), c.rttStats.SmoothedRTT())
+	token, err := c.tokenGenerator.NewToken(c.sendConn().RemoteAddr(), c.rttStats.SmoothedRTT())
 	if err != nil {
 		return err
 	}
@@ -999,7 +1043,7 @@ func (c *Conn) handleHandshakeConfirmed(now monotime.Time) error {
 	c.handshakeConfirmed = true
 	c.cryptoStreamHandler.SetHandshakeConfirmed()
 
-	if !c.config.DisablePathMTUDiscovery && c.conn.capabilities().DF {
+	if !c.config.DisablePathMTUDiscovery && c.sendConn().capabilities().DF {
 		c.mtuDiscoverer.Start(now)
 	}
 	return nil
@@ -1069,7 +1113,7 @@ func (c *Conn) handleOnePacket(rp receivedPacket, datagramPayloadChecksum qlog.D
 	p := rp
 	for len(data) > 0 {
 		if counter > 0 {
-			p = *(p.Clone())
+			p = *p.Clone()
 			p.data = data
 
 			destConnID, err := wire.ParseConnectionID(p.data, c.srcConnIDLen)
@@ -1276,7 +1320,7 @@ func (c *Conn) handleShortHeaderPacket(
 	}
 	if c.config.DisablePathManager {
 		// for hysteria2 port hopping, direct change remote address without connection migration logic
-		c.conn.ChangeRemoteAddr(p.remoteAddr, p.info)
+		c.sendConn().ChangeRemoteAddr(p.remoteAddr, p.info)
 		return true, nil
 	}
 
@@ -1315,7 +1359,7 @@ func (c *Conn) handleShortHeaderPacket(
 		protocol.ByteCount(c.config.InitialPacketSize),
 		maxPacketSize,
 	)
-	c.conn.ChangeRemoteAddr(p.remoteAddr, p.info)
+	c.sendConn().ChangeRemoteAddr(p.remoteAddr, p.info)
 	return true, nil
 }
 
@@ -1695,10 +1739,11 @@ func (c *Conn) handleUnpackedLongHeaderPacket(
 			}
 			if c.qlogger != nil {
 				var srcAddr, destAddr *net.UDPAddr
-				if addr, ok := c.conn.LocalAddr().(*net.UDPAddr); ok {
+				sc := c.sendConn()
+				if addr, ok := sc.LocalAddr().(*net.UDPAddr); ok {
 					srcAddr = addr
 				}
-				if addr, ok := c.conn.RemoteAddr().(*net.UDPAddr); ok {
+				if addr, ok := sc.RemoteAddr().(*net.UDPAddr); ok {
 					destAddr = addr
 				}
 				c.qlogger.RecordEvent(startedConnectionEvent(srcAddr, destAddr))
@@ -2514,7 +2559,7 @@ func (c *Conn) sendPackets(now monotime.Time) error {
 				c.logger.Debugf("sending path probe packet from %s", c.LocalAddr())
 				c.logShortHeaderPacket(probe, protocol.ECNNon, buf.Len())
 				c.registerPackedShortHeaderPacket(probe, protocol.ECNNon, now)
-				tr.WriteTo(buf.Data, c.conn.RemoteAddr())
+				tr.WriteTo(buf.Data, c.sendConn().RemoteAddr())
 				// There's (likely) more data to send. Loop around again.
 				c.scheduleSending()
 				return nil
@@ -2567,7 +2612,7 @@ func (c *Conn) sendPackets(now monotime.Time) error {
 		return nil
 	}
 
-	if c.conn.capabilities().GSO {
+	if c.sendConn().capabilities().GSO {
 		return c.sendPacketsWithGSO(now)
 	}
 	return c.sendPacketsWithoutGSO(now)
@@ -2880,7 +2925,7 @@ func (c *Conn) sendConnectionClose(e error) ([]byte, error) {
 	}
 	ecn := c.sentPacketHandler.ECNMode(packet.IsOnlyShortHeaderPacket())
 	c.logCoalescedPacket(packet, ecn)
-	return packet.buffer.Data, c.conn.Write(packet.buffer.Data, 0, ecn)
+	return packet.buffer.Data, c.sendConn().Write(packet.buffer.Data, 0, ecn)
 }
 
 func (c *Conn) maxPacketSize() protocol.ByteCount {
@@ -3071,10 +3116,10 @@ func (c *Conn) ReceiveDatagram(ctx context.Context) ([]byte, error) {
 }
 
 // LocalAddr returns the local address of the QUIC connection.
-func (c *Conn) LocalAddr() net.Addr { return c.conn.LocalAddr() }
+func (c *Conn) LocalAddr() net.Addr { return c.sendConn().LocalAddr() }
 
 // RemoteAddr returns the remote address of the QUIC connection.
-func (c *Conn) RemoteAddr() net.Addr { return c.conn.RemoteAddr() }
+func (c *Conn) RemoteAddr() net.Addr { return c.sendConn().RemoteAddr() }
 
 // getPathManager lazily initializes the Conn's pathManagerOutgoing.
 // May create multiple pathManagerOutgoing objects if called concurrently.
@@ -3175,7 +3220,9 @@ func (c *Conn) SetCongestionControl(cc congestion.CongestionControl) {
 
 // SetRemoteAddr Replace the current remote addr with a new one
 func (c *Conn) SetRemoteAddr(addr net.Addr) {
-	c.conn.SetRemoteAddr(addr)
+	c.sendConnMx.Lock()
+	c.sendConn().SetRemoteAddr(addr)
+	c.sendConnMx.Unlock()
 }
 
 // Config Return current config

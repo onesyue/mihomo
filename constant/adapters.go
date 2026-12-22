@@ -165,6 +165,14 @@ type TransportPrewarmer interface {
 	PreWarmTransport(ctx context.Context) error
 }
 
+// SafeDialRetryer is implemented by outbound adapters whose DialContext
+// establishes transport/handshake state before sending any upper-layer
+// application payload, allowing concurrent hedged or fast-failover dialing
+// without non-idempotent payload replay.
+type SafeDialRetryer interface {
+	SupportsSafeDialRetry() bool
+}
+
 type DelayHistory struct {
 	Time  time.Time `json:"time"`
 	Delay uint16    `json:"delay"`

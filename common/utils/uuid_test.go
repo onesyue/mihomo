@@ -2,6 +2,7 @@ package utils
 
 import (
 	"reflect"
+	"sync"
 	"testing"
 
 	"github.com/gofrs/uuid/v5"
@@ -62,5 +63,38 @@ func TestUUIDMap(t *testing.T) {
 				t.Errorf("UUIDMap() got = %v, want %v", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestNewUUIDV4ConcurrentUniquenessAndRFC9562(t *testing.T) {
+	const workers = 16
+	const perWorker = 500
+	results := make([]uuid.UUID, workers*perWorker)
+
+	var wg sync.WaitGroup
+	for w := range workers {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			base := worker * perWorker
+			for i := range perWorker {
+				results[base+i] = NewUUIDV4()
+			}
+		}(w)
+	}
+	wg.Wait()
+
+	seen := make(map[uuid.UUID]struct{}, len(results))
+	for _, u := range results {
+		if u.Version() != uuid.V4 {
+			t.Fatalf("expected UUID v4, got v%d", u.Version())
+		}
+		if u.Variant() != uuid.VariantRFC9562 {
+			t.Fatalf("expected RFC9562 variant, got %v", u.Variant())
+		}
+		if _, dup := seen[u]; dup {
+			t.Fatalf("duplicate UUID v4 generated: %s", u)
+		}
+		seen[u] = struct{}{}
 	}
 }

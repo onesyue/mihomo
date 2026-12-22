@@ -53,40 +53,102 @@ func (u *URLTest) ForceSet(name string) {
 	u.fastSingle.Reset()
 }
 
+func (u *URLTest) dialHooks() groupDialHooks {
+	return groupDialHooks{
+		groupAdapter:   u,
+		testURL:        u.testUrl,
+		breaker:        &u.breaker,
+		resetSelection: u.fastSingle.Reset,
+		onGroupFailed: func(tp C.AdapterType, err error) {
+			u.onDialFailed(tp, err, u.healthCheck)
+		},
+		onGroupSucceeded: u.onDialSuccess,
+	}
+}
+
+func (u *URLTest) hasLiveManualSelection(proxies []C.Proxy) bool {
+	selected := u.automaticSelection.selectedName()
+	if selected == "" {
+		return false
+	}
+	for _, proxy := range proxies {
+		if proxy.Name() == selected && proxy.AliveForTestUrl(u.testUrl) {
+			return true
+		}
+	}
+	return false
+}
+
+func (u *URLTest) pickSecondary(primary C.Proxy, requireUDP bool) C.Proxy {
+	if primary == nil {
+		return nil
+	}
+	proxies := u.GetProxies(false)
+	if len(proxies) <= 1 || u.hasLiveManualSelection(proxies) {
+		return nil
+	}
+	now := time.Now()
+	ignoreQuarantine := !u.breaker.anyNonQuarantinedAlive(proxies, u.testUrl, now)
+	var best C.Proxy
+	bestDelay := uint32(urlTestDeadDelay)
+	for _, proxy := range proxies {
+		if proxy == nil || proxy == primary || proxy.Name() == primary.Name() {
+			continue
+		}
+		if !proxy.AliveForTestUrl(u.testUrl) {
+			continue
+		}
+		if requireUDP && !proxySupportsUDP(proxy) {
+			continue
+		}
+		if !requireUDP && !supportsSafeDialRetry(proxy) {
+			continue
+		}
+		delay := u.scoredDelay(proxy, now, ignoreQuarantine)
+		if best == nil || delay < bestDelay {
+			best = proxy
+			bestDelay = delay
+		}
+	}
+	return best
+}
+
 // DialContext implements C.ProxyAdapter
 func (u *URLTest) DialContext(ctx context.Context, metadata *C.Metadata) (c C.Conn, err error) {
 	proxy := u.fast(true)
-	c, err, proxy = u.automaticSelection.dialWithRecovery(ctx, metadata, proxy, func() []C.Proxy { return u.GetProxies(false) }, u.testUrl)
-	if err == nil {
-		c.AppendToChains(u)
-	} else if !errors.Is(err, errRecoveryInterrupted) {
-		u.onDialFailed(proxy.Type(), err, u.healthCheck)
+	if u.automaticSelection.hasActiveRetryLease() {
+		c, err, proxy = u.automaticSelection.dialWithRecovery(ctx, metadata, proxy, func() []C.Proxy { return u.GetProxies(false) }, u.testUrl)
+		if err == nil {
+			c.AppendToChains(u)
+		} else if !errors.Is(err, errRecoveryInterrupted) {
+			u.onDialFailed(proxyAdapterType(proxy), err, u.healthCheck)
+		}
+
+		if N.NeedHandshake(c) {
+			c = callback.NewHandshakeCallBackConn(c, func(err error) {
+				if err == nil {
+					u.breaker.recordSuccess(proxy)
+					u.onDialSuccess()
+				} else {
+					if u.breaker.recordFailure(proxy, nil, err, time.Now()) {
+						u.fastSingle.Reset()
+					}
+					u.onDialFailed(proxyAdapterType(proxy), err, u.healthCheck)
+				}
+			})
+		}
+		return c, err
 	}
 
-	if N.NeedHandshake(c) {
-		c = callback.NewHandshakeCallBackConn(c, func(err error) {
-			if err == nil {
-				u.onDialSuccess()
-			} else {
-				u.onDialFailed(proxy.Type(), err, u.healthCheck)
-			}
-		})
-	}
-
-	return c, err
+	secondary := u.pickSecondary(proxy, false)
+	return dialStaggeredHedged(ctx, metadata, proxy, secondary, u.dialHooks())
 }
 
 // ListenPacketContext implements C.ProxyAdapter
 func (u *URLTest) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (C.PacketConn, error) {
 	proxy := u.fast(true)
-	pc, err := proxy.ListenPacketContext(ctx, metadata)
-	if err == nil {
-		pc.AppendToChains(u)
-	} else {
-		u.onDialFailed(proxy.Type(), err, u.healthCheck)
-	}
-
-	return pc, err
+	secondary := u.pickSecondary(proxy, true)
+	return listenPacketFastFailover(ctx, metadata, proxy, secondary, u.dialHooks())
 }
 
 // Unwrap implements C.ProxyAdapter
@@ -101,11 +163,12 @@ func (u *URLTest) healthCheck() {
 }
 
 const (
-	urlTestFailPenaltyMS    uint32 = 180
-	urlTestHistoryWindow           = 4
-	urlTestMaxMeasuredDelay uint32 = 0xfffe
-	urlTestUntestedDelay    uint32 = 0xffff
-	urlTestDeadDelay        uint32 = 0x7fffffff
+	urlTestFailPenaltyMS        uint32 = 180
+	urlTestHistoryWindow               = 4
+	urlTestMaxMeasuredDelay     uint32 = 0xfffe
+	urlTestUntestedDelay        uint32 = 0xffff
+	urlTestQuarantinedDelayBase uint32 = 0x100000
+	urlTestDeadDelay            uint32 = 0x7fffffff
 )
 
 type testUrlDelayHistoryProvider interface {
@@ -160,6 +223,24 @@ func (u *URLTest) effectiveDelay(proxy C.Proxy) uint32 {
 	return effective
 }
 
+func (u *URLTest) scoredDelay(proxy C.Proxy, now time.Time, ignoreQuarantine bool) uint32 {
+	base := u.effectiveDelay(proxy)
+	if base >= urlTestDeadDelay {
+		return urlTestDeadDelay
+	}
+	penalized, quarantined := u.breaker.stateFor(proxy, u.testUrl, now)
+	if quarantined && !ignoreQuarantine {
+		return urlTestQuarantinedDelayBase + base
+	}
+	if penalized {
+		if base < urlTestUntestedDelay {
+			return min(urlTestUntestedDelay-1, base+softBreakerSingleFailPenaltyMS)
+		}
+		return base + softBreakerSingleFailPenaltyMS
+	}
+	return base
+}
+
 func (u *URLTest) fast(touch bool) C.Proxy {
 	elm, _, shared := u.fastSingle.Do(func() (C.Proxy, error) {
 		u.automaticSelection.mu.Lock()
@@ -177,15 +258,25 @@ func (u *URLTest) fast(touch bool) C.Proxy {
 			}
 		}
 
-		if u.fastNode == nil || !proxyPresent(proxies, u.fastNode) || !u.fastNode.AliveForTestUrl(u.testUrl) {
+		now := time.Now()
+		ignoreQuarantine := !u.breaker.anyNonQuarantinedAlive(proxies, u.testUrl, now)
+
+		fastQuarantined := false
+		if u.fastNode != nil && !ignoreQuarantine {
+			_, fastQuarantined = u.breaker.stateFor(u.fastNode, u.testUrl, now)
+		}
+		if u.fastNode == nil || !proxyPresent(proxies, u.fastNode) || !u.fastNode.AliveForTestUrl(u.testUrl) || fastQuarantined {
 			if advised := u.automaticSelection.advised(proxies, u.testUrl); advised != nil {
-				u.fastNode = advised
-				return advised, nil
+				_, advQuarantined := u.breaker.stateFor(advised, u.testUrl, now)
+				if ignoreQuarantine || !advQuarantined {
+					u.fastNode = advised
+					return advised, nil
+				}
 			}
 		}
 
 		fast := proxies[0]
-		minDelay := u.effectiveDelay(fast)
+		minDelay := u.scoredDelay(fast, now, ignoreQuarantine)
 		fastNotExist := u.fastNode == nil || u.fastNode.Name() != fast.Name()
 
 		for _, proxy := range proxies[1:] {
@@ -197,7 +288,7 @@ func (u *URLTest) fast(touch bool) C.Proxy {
 				continue
 			}
 
-			delay := u.effectiveDelay(proxy)
+			delay := u.scoredDelay(proxy, now, ignoreQuarantine)
 			if delay < minDelay {
 				fast = proxy
 				minDelay = delay
@@ -205,7 +296,7 @@ func (u *URLTest) fast(touch bool) C.Proxy {
 
 		}
 		// tolerance
-		if u.fastNode == nil || fastNotExist || !u.fastNode.AliveForTestUrl(u.testUrl) || u.effectiveDelay(u.fastNode) > minDelay+uint32(u.tolerance) {
+		if u.fastNode == nil || fastNotExist || !u.fastNode.AliveForTestUrl(u.testUrl) || u.scoredDelay(u.fastNode, now, ignoreQuarantine) > minDelay+uint32(u.tolerance) {
 			u.fastNode = fast
 		}
 		return u.fastNode, nil
@@ -222,7 +313,19 @@ func (u *URLTest) SupportUDP() bool {
 	if u.disableUDP {
 		return false
 	}
-	return u.fast(false).SupportUDP()
+	if proxySupportsUDP(u.fast(false)) {
+		return true
+	}
+	proxies := u.GetProxies(false)
+	if u.hasLiveManualSelection(proxies) {
+		return false
+	}
+	for _, proxy := range proxies {
+		if proxy != nil && proxy.AliveForTestUrl(u.testUrl) && proxySupportsUDP(proxy) {
+			return true
+		}
+	}
+	return false
 }
 
 // IsL3Protocol implements C.ProxyAdapter

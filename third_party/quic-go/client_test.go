@@ -2,11 +2,12 @@ package quic
 
 import (
 	"context"
-	"github.com/metacubex/tls"
 	"net"
 	"runtime"
 	"testing"
 	"time"
+
+	"github.com/metacubex/tls"
 
 	"github.com/stretchr/testify/require"
 )
@@ -16,7 +17,7 @@ func TestDial(t *testing.T) {
 		testDial(t,
 			func(ctx context.Context, addr net.Addr) error {
 				conn := newUDPConnLocalhost(t)
-				_, err := Dial(ctx, conn, addr, &tls.Config{}, nil)
+				_, err := Dial(ctx, conn, addr, &tls.Config{InsecureSkipVerify: true}, nil)
 				return err
 			},
 			false,
@@ -27,7 +28,7 @@ func TestDial(t *testing.T) {
 		testDial(t,
 			func(ctx context.Context, addr net.Addr) error {
 				conn := newUDPConnLocalhost(t)
-				_, err := DialEarly(ctx, conn, addr, &tls.Config{}, nil)
+				_, err := DialEarly(ctx, conn, addr, &tls.Config{InsecureSkipVerify: true}, nil)
 				return err
 			},
 			false,
@@ -37,7 +38,7 @@ func TestDial(t *testing.T) {
 	t.Run("DialAddr", func(t *testing.T) {
 		testDial(t,
 			func(ctx context.Context, addr net.Addr) error {
-				_, err := DialAddr(ctx, addr.String(), &tls.Config{}, nil)
+				_, err := DialAddr(ctx, addr.String(), &tls.Config{InsecureSkipVerify: true}, nil)
 				return err
 			},
 			true,
@@ -47,7 +48,7 @@ func TestDial(t *testing.T) {
 	t.Run("DialAddrEarly", func(t *testing.T) {
 		testDial(t,
 			func(ctx context.Context, addr net.Addr) error {
-				_, err := DialAddrEarly(ctx, addr.String(), &tls.Config{}, nil)
+				_, err := DialAddrEarly(ctx, addr.String(), &tls.Config{InsecureSkipVerify: true}, nil)
 				return err
 			},
 			true,

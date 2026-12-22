@@ -126,9 +126,17 @@ func TestCubicSenderPacing(t *testing.T) {
 	sender.rttStats.UpdateRTT(10*time.Millisecond, 0)
 	sender.clock.Advance(time.Hour)
 
-	// Fill the send window with data, then verify that we can't send.
-	sender.SendAvailableSendWindow()
-	sender.AckNPackets(1)
+	// Exhaust the initial burst allowance and fill the send window with data,
+	// then verify that pacing delays subsequent sends once budget is depleted.
+	for sender.sender.HasPacingBudget(sender.clock.Now()) {
+		sender.SendAvailableSendWindow()
+		if sender.sender.HasPacingBudget(sender.clock.Now()) {
+			// Advance simulated ACK without advancing clock past pacing refill
+			sender.ackedPacketNumber++
+			sender.sender.OnPacketAcked(sender.ackedPacketNumber, maxDatagramSize, sender.bytesInFlight, sender.clock.Now())
+			sender.bytesInFlight -= maxDatagramSize
+		}
+	}
 
 	// Check that we can't send immediately due to pacing
 	delay := sender.sender.TimeUntilSend(sender.bytesInFlight)

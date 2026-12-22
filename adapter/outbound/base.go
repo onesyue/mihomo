@@ -377,6 +377,7 @@ type autoCloseProxyAdapter struct {
 }
 
 func (p *autoCloseProxyAdapter) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.Conn, err error) {
+	defer runtime.KeepAlive(p)
 	c, err := p.ProxyAdapter.DialContext(ctx, metadata)
 	if err != nil {
 		return nil, err
@@ -388,6 +389,7 @@ func (p *autoCloseProxyAdapter) DialContext(ctx context.Context, metadata *C.Met
 }
 
 func (p *autoCloseProxyAdapter) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (_ C.PacketConn, err error) {
+	defer runtime.KeepAlive(p)
 	pc, err := p.ProxyAdapter.ListenPacketContext(ctx, metadata)
 	if err != nil {
 		return nil, err
@@ -401,17 +403,20 @@ func (p *autoCloseProxyAdapter) ListenPacketContext(ctx context.Context, metadat
 // SupportsSafeDialRetry forwards only an explicit underlying adapter proof.
 // Multiplexing/transport wrappers that do not implement it remain unsupported.
 func (p *autoCloseProxyAdapter) SupportsSafeDialRetry() bool {
+	defer runtime.KeepAlive(p)
 	proof, ok := p.ProxyAdapter.(interface{ SupportsSafeDialRetry() bool })
 	return ok && proof.SupportsSafeDialRetry()
 }
 
 func (p *autoCloseProxyAdapter) ResetTransport() {
+	defer runtime.KeepAlive(p)
 	if resetter, ok := p.ProxyAdapter.(C.TransportResetter); ok {
 		resetter.ResetTransport()
 	}
 }
 
 func (p *autoCloseProxyAdapter) PreWarmTransport(ctx context.Context) error {
+	defer runtime.KeepAlive(p)
 	if prewarmer, ok := p.ProxyAdapter.(C.TransportPrewarmer); ok {
 		return prewarmer.PreWarmTransport(ctx)
 	}

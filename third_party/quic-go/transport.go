@@ -5,11 +5,12 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
-	"github.com/metacubex/tls"
 	"net"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/metacubex/tls"
 
 	"github.com/metacubex/quic-go/internal/protocol"
 	"github.com/metacubex/quic-go/internal/utils"
@@ -373,6 +374,10 @@ func (t *Transport) doDial(
 }
 
 func (t *Transport) init(allowZeroLengthConnIDs bool) error {
+	return t.initWithConnIDLen(allowZeroLengthConnIDs, protocol.DefaultConnectionIDLength)
+}
+
+func (t *Transport) initWithConnIDLen(allowZeroLengthConnIDs bool, defaultConnIDLen int) error {
 	t.initOnce.Do(func() {
 		var conn rawConn
 		if c, ok := t.Conn.(rawConn); ok {
@@ -409,7 +414,7 @@ func (t *Transport) init(allowZeroLengthConnIDs bool) error {
 		} else {
 			connIDLen := t.ConnectionIDLength
 			if t.ConnectionIDLength == 0 && !allowZeroLengthConnIDs {
-				connIDLen = protocol.DefaultConnectionIDLength
+				connIDLen = defaultConnIDLen
 			}
 			t.connIDLen = connIDLen
 			t.connIDGenerator = &protocol.DefaultConnectionIDGenerator{ConnLen: t.connIDLen}
@@ -427,6 +432,23 @@ func (t *Transport) init(allowZeroLengthConnIDs bool) error {
 		go t.runSendQueue()
 	})
 	return t.initErr
+}
+
+func (t *Transport) closeErrValue() error {
+	t.mutex.Lock()
+	defer t.mutex.Unlock()
+	return t.closeErr
+}
+
+func (t *Transport) closeAndReleaseConn() {
+	_ = t.init(false)
+	t.close(nil)
+	if t.Conn != nil {
+		_ = t.Conn.Close()
+	}
+	if t.listening != nil {
+		<-t.listening
+	}
 }
 
 // WriteTo sends a packet on the underlying connection.

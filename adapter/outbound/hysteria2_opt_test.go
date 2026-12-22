@@ -944,6 +944,7 @@ func TestHY2PreWarmTransportEstablishesReusableSessionFastPathAndSafeFailure(t *
 	defer out.Close()
 
 	wrapped := NewAutoCloseProxyAdapter(out)
+	defer wrapped.Close()
 	require.True(t, wrapped.(interface{ SupportsTransportPreWarm() bool }).SupportsTransportPreWarm())
 
 	// 1) PreWarmTransport establishes the QUIC 1-RTT + /auth session with zero destination streams.

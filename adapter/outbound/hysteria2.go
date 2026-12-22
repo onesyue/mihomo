@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"runtime"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -19,6 +20,7 @@ import (
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/log"
 	"github.com/metacubex/mihomo/transport/tuic/common"
+	"github.com/metacubex/mihomo/tunnel/statistic"
 
 	"github.com/metacubex/http"
 	"github.com/metacubex/quic-go"
@@ -156,6 +158,13 @@ var errHY2TransportReset = errors.New("network changed")
 
 var _ C.TransportResetter = (*Hysteria2)(nil)
 var _ C.TransportPrewarmer = (*Hysteria2)(nil)
+var _ C.SafeDialRetryer = (*Hysteria2)(nil)
+
+// Hy2PortHops returns the cumulative lock-free count of Hysteria2 zero-drop
+// local/remote UDP port hot-rebinds and traffic-driven anti-QoS rotations.
+func Hy2PortHops() uint64 {
+	return statistic.Hy2PortHops()
+}
 
 type Hysteria2 struct {
 	*Base
@@ -164,14 +173,37 @@ type Hysteria2 struct {
 	client                  *hysteria2.Client
 	quicConfig              *quic.Config
 	serverPorts             []uint16
+	salamanderPSK           []byte
+	geckoPSK                []byte
+	geckoMinPacketSize      int
+	geckoMaxPacketSize      int
 	reactiveHopThreshold    time.Duration
 	reactiveHopCooldown     time.Duration
+	trafficHopBytes         uint64
+	trafficHopMinInterval   time.Duration
 	activeQuicConn          atomic.Pointer[quic.Conn]
 	lastReactiveHopUnixNano atomic.Int64
+	lastPortHopUnixNano     atomic.Int64
+	bytesSinceLastHop       atomic.Uint64
+	trafficHopWakeCh        chan struct{}
+	rebindMu                sync.Mutex
+}
+
+// SupportsSafeDialRetry reports whether DialContext establishes the QUIC
+// session and opens a stream without transmitting upper-layer application
+// payload, making concurrent hedged or fast-failover dialing safe when not chained.
+func (h *Hysteria2) SupportsSafeDialRetry() bool {
+	return h != nil && h.option != nil && h.option.DialerProxy == "" && h.option.DialerForAPI == nil
 }
 
 func (h *Hysteria2) canReactivePortHop() bool {
-	return h != nil && len(h.serverPorts) > 1
+	if h == nil {
+		return false
+	}
+	if h.option != nil && h.option.RealmOpts.Enable {
+		return false
+	}
+	return h.dialer != nil || len(h.serverPorts) > 1
 }
 
 func (h *Hysteria2) hopThreshold() time.Duration {
@@ -186,6 +218,110 @@ func (h *Hysteria2) hopCooldown() time.Duration {
 		return h.reactiveHopCooldown
 	}
 	return hy2ReactiveHopCooldown
+}
+
+func (h *Hysteria2) trafficBytesThreshold() uint64 {
+	if h != nil && h.trafficHopBytes > 0 {
+		return h.trafficHopBytes
+	}
+	return hy2TrafficHopBytesThreshold
+}
+
+func (h *Hysteria2) trafficMinInterval() time.Duration {
+	if h != nil && h.trafficHopMinInterval > 0 {
+		return h.trafficHopMinInterval
+	}
+	return hy2TrafficHopMinInterval
+}
+
+func (h *Hysteria2) recordSessionTraffic(qc *quic.Conn, n uint64) {
+	if h == nil || n == 0 || qc == nil || h.activeQuicConn.Load() != qc {
+		return
+	}
+	total := h.bytesSinceLastHop.Add(n)
+	thresh := h.trafficBytesThreshold()
+	if thresh == 0 || total < thresh {
+		return
+	}
+	if ch := h.trafficHopWakeCh; ch != nil {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (h *Hysteria2) openRebindTransport(ctx context.Context, targetAddr *net.UDPAddr) (*quic.Transport, error) {
+	if h == nil || h.dialer == nil || targetAddr == nil {
+		return nil, errors.New("hysteria2: rebind dialer unavailable")
+	}
+	listenCtx, cancel := context.WithTimeout(ctx, hy2RebindSocketTimeout)
+	defer cancel()
+	pc, err := h.dialer.ListenPacket(listenCtx, "udp", "", targetAddr.AddrPort())
+	if err != nil {
+		return nil, err
+	}
+	quic.ConfigurePacketConnBuffers(unwrapHY2RawPacketConn(pc))
+	if len(h.geckoPSK) > 0 {
+		pc = wrapGeckoPacketConn(pc, h.geckoPSK, h.geckoMinPacketSize, h.geckoMaxPacketSize)
+	} else if len(h.salamanderPSK) > 0 {
+		pc = wrapSalamanderPacketConn(pc, h.salamanderPSK)
+	}
+	tr := &quic.Transport{
+		Conn: pc,
+	}
+	tr.SetCreatedConn(true)
+	tr.SetSingleUse(true)
+	return tr, nil
+}
+
+func (h *Hysteria2) performPortHopLocked(qc *quic.Conn, nowNano int64) bool {
+	if qc == nil || qc.Context().Err() != nil {
+		return false
+	}
+	if active := h.activeQuicConn.Load(); active != nil && active != qc {
+		return false
+	}
+	currentUDPAddr, ok := qc.RemoteAddr().(*net.UDPAddr)
+	if !ok || currentUDPAddr == nil {
+		return false
+	}
+
+	targetAddr := currentUDPAddr
+	remoteStepped := false
+	if nextPort, ok := pickDifferentHY2Port(h.serverPorts, currentUDPAddr.Port); ok {
+		targetAddr = &net.UDPAddr{
+			IP:   currentUDPAddr.IP,
+			Port: int(nextPort),
+			Zone: currentUDPAddr.Zone,
+		}
+		remoteStepped = true
+	}
+
+	newTr, err := h.openRebindTransport(qc.Context(), targetAddr)
+	if err == nil && newTr != nil {
+		if remoteStepped {
+			qc.SetRemoteAddr(targetAddr)
+		}
+		if rebindErr := qc.RebindLocalTransport(newTr, true); rebindErr != nil {
+			_ = newTr.Close()
+			if newTr.Conn != nil {
+				_ = newTr.Conn.Close()
+			}
+			if !remoteStepped {
+				return false
+			}
+		}
+	} else if remoteStepped {
+		qc.SetRemoteAddr(targetAddr)
+	} else {
+		return false
+	}
+
+	h.bytesSinceLastHop.Store(0)
+	h.lastPortHopUnixNano.Store(nowNano)
+	statistic.RecordHy2PortHop()
+	return true
 }
 
 func pickDifferentHY2Port(ports []uint16, currentPort int) (uint16, bool) {
@@ -225,11 +361,11 @@ func pickDifferentHY2Port(ports []uint16, currentPort int) (uint16, bool) {
 	return 0, false
 }
 
-// maybeReactivePortHop atomically swaps qc's remote UDP port to a different
-// port in h.serverPorts when ack-eliciting packets have gone unanswered for at
-// least hy2ReactiveHopThreshold (2.5s) and hy2ReactiveHopCooldown (1.5s) has
-// elapsed. QUIC preserves the Connection ID and PTO retransmits unacknowledged
-// frames over the new UDP port with zero stream drops.
+// maybeReactivePortHop hot-rebinds qc's local ephemeral UDP source port via
+// RebindLocalTransport(newTr, true) (and steps remote port if len(serverPorts) > 1)
+// when ack-eliciting packets have gone unanswered for at least
+// hy2ReactiveHopThreshold (1.2s) and hy2ReactiveHopCooldown (2s) has elapsed,
+// preserving QUIC streams and BBR state with zero drops.
 func (h *Hysteria2) maybeReactivePortHop(qc *quic.Conn) bool {
 	if !h.canReactivePortHop() || qc == nil || qc.Context().Err() != nil {
 		return false
@@ -252,31 +388,59 @@ func (h *Hysteria2) maybeReactivePortHop(qc *quic.Conn) bool {
 
 	nowNano := time.Now().UnixNano()
 	cooldownNano := h.hopCooldown().Nanoseconds()
+	var prevLast int64
 	for {
 		last := h.lastReactiveHopUnixNano.Load()
 		if last > 0 && cooldownNano > 0 && nowNano-last < cooldownNano {
 			return false
 		}
 		if h.lastReactiveHopUnixNano.CompareAndSwap(last, nowNano) {
+			prevLast = last
 			break
 		}
 	}
 
-	currentUDPAddr, ok = qc.RemoteAddr().(*net.UDPAddr)
-	if !ok || currentUDPAddr == nil {
+	h.rebindMu.Lock()
+	hopped := h.performPortHopLocked(qc, nowNano)
+	h.rebindMu.Unlock()
+	if !hopped {
+		h.lastReactiveHopUnixNano.CompareAndSwap(nowNano, prevLast)
 		return false
 	}
-	nextPort, ok := pickDifferentHY2Port(h.serverPorts, currentUDPAddr.Port)
-	if !ok {
-		return false
-	}
-	nextAddr := &net.UDPAddr{
-		IP:   currentUDPAddr.IP,
-		Port: int(nextPort),
-		Zone: currentUDPAddr.Zone,
-	}
-	qc.SetRemoteAddr(nextAddr)
 	return true
+}
+
+// maybeTrafficPortHop preventively hot-rebinds qc's local ephemeral UDP source
+// port (and steps remote port when configured) once session traffic reaches
+// trafficBytesThreshold (512 MiB) and at least trafficMinInterval (45s) has
+// elapsed since connection establishment or the previous port rotation.
+func (h *Hysteria2) maybeTrafficPortHop(qc *quic.Conn) bool {
+	if !h.canReactivePortHop() || qc == nil || qc.Context().Err() != nil {
+		return false
+	}
+	bytesThresh := h.trafficBytesThreshold()
+	if bytesThresh == 0 || h.bytesSinceLastHop.Load() < bytesThresh {
+		return false
+	}
+	if deadThreshold := hy2DeadPathTimeout; deadThreshold > 0 && qc.UnansweredAckElicitingDuration() >= deadThreshold {
+		return false
+	}
+	intervalNano := h.trafficMinInterval().Nanoseconds()
+	nowNano := time.Now().UnixNano()
+	if last := h.lastPortHopUnixNano.Load(); last > 0 && intervalNano > 0 && nowNano-last < intervalNano {
+		return false
+	}
+
+	h.rebindMu.Lock()
+	defer h.rebindMu.Unlock()
+	if h.bytesSinceLastHop.Load() < bytesThresh {
+		return false
+	}
+	nowNano = time.Now().UnixNano()
+	if last := h.lastPortHopUnixNano.Load(); last > 0 && intervalNano > 0 && nowNano-last < intervalNano {
+		return false
+	}
+	return h.performPortHopLocked(qc, nowNano)
 }
 
 func (h *Hysteria2) nextReactiveHopDelay(unanswered time.Duration) time.Duration {
@@ -324,17 +488,25 @@ func (h *Hysteria2) watchReactivePortHop(qc *quic.Conn) {
 	if !h.canReactivePortHop() || qc == nil {
 		return
 	}
+	wakeCh := h.trafficHopWakeCh
 	timer := time.NewTimer(h.reactiveWatcherNextWait(qc))
 	defer timer.Stop()
 	for {
 		select {
 		case <-qc.Context().Done():
 			return
+		case <-wakeCh:
+			if qc.Context().Err() != nil || h.activeQuicConn.Load() != qc {
+				return
+			}
+			h.maybeTrafficPortHop(qc)
 		case <-timer.C:
 			if qc.Context().Err() != nil || h.activeQuicConn.Load() != qc {
 				return
 			}
-			h.maybeReactivePortHop(qc)
+			if !h.maybeReactivePortHop(qc) {
+				h.maybeTrafficPortHop(qc)
+			}
 			timer.Reset(h.reactiveWatcherNextWait(qc))
 		}
 	}
@@ -464,7 +636,7 @@ func (h *Hysteria2) ListenPacketContext(ctx context.Context, metadata *C.Metadat
 	if pc == nil {
 		return nil, errors.New("packetConn is nil")
 	}
-	return NewPacketConn(N.NewThreadSafePacketConn(pc), h), nil
+	return NewPacketConn(N.NewThreadSafePacketConn(newHY2SessionPacketConn(pc, h, h.activeQuicConn.Load())), h), nil
 }
 
 // PreWarmTransport proactively establishes the multiplexed QUIC 1-RTT + /auth
@@ -509,6 +681,8 @@ func (h *Hysteria2) PreWarmTransport(ctx context.Context) error {
 // BBR congestion state.
 func (h *Hysteria2) ResetTransport() {
 	h.lastReactiveHopUnixNano.Store(0)
+	h.lastPortHopUnixNano.Store(0)
+	h.bytesSinceLastHop.Store(0)
 	if qc := h.activeQuicConn.Swap(nil); qc != nil {
 		_ = qc.CloseWithError(0, "network changed")
 	}
@@ -548,7 +722,8 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
 			RoutingMark:  option.RoutingMark,
 			Prefer:       option.IPVersion,
 		}),
-		option: &option,
+		option:           &option,
+		trafficHopWakeCh: make(chan struct{}, 1),
 	}
 	outbound.dialer = option.NewDialer(outbound.DialOptions())
 
@@ -633,6 +808,10 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
 	if geckoPassword != "" {
 		geckoPSK = []byte(geckoPassword)
 	}
+	outbound.salamanderPSK = salamanderPSK
+	outbound.geckoPSK = geckoPSK
+	outbound.geckoMinPacketSize = geckoMinPacketSize
+	outbound.geckoMaxPacketSize = geckoMaxPacketSize
 	packetListener := newHY2PacketDialer(outbound.dialer)
 
 	clientOptions := hysteria2.ClientOptions{
@@ -683,6 +862,8 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
 			pc, qc, err := common.DialQuic(ctx, addr, outbound.DialOptions(), wrappedDialer, tlsCfg, dialCfg, common.DialQuicOption{Early: early})
 			if err == nil && qc != nil {
 				outbound.lastReactiveHopUnixNano.Store(0)
+				outbound.lastPortHopUnixNano.Store(time.Now().UnixNano())
+				outbound.bytesSinceLastHop.Store(0)
 				outbound.activeQuicConn.Store(qc)
 				if outbound.canReactivePortHop() {
 					go outbound.watchReactivePortHop(qc)

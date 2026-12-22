@@ -74,6 +74,14 @@ func (p *Proxy) PreWarmTransport(ctx context.Context) error {
 	return nil
 }
 
+// SupportsSafeDialRetry implements C.SafeDialRetryer
+func (p *Proxy) SupportsSafeDialRetry() bool {
+	if retryer, ok := p.ProxyAdapter.(C.SafeDialRetryer); ok {
+		return retryer.SupportsSafeDialRetry()
+	}
+	return false
+}
+
 // AliveForTestUrl implements C.Proxy
 func (p *Proxy) AliveForTestUrl(url string) bool {
 	if state, ok := p.extra.Load(url); ok {

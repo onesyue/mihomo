@@ -233,3 +233,30 @@ func TestYueLinkNetworkChangedRouteResetsOutboundTransportsAndPreservesFakeIP(t 
 	require.True(t, ok)
 	require.Equal(t, "keepalive.yue.to", host)
 }
+
+func TestYueLinkDiagnosticsRouteExposesPortHopAndFailoverCounters(t *testing.T) {
+	hopBefore := statistic.Hy2PortHops()
+	foBefore := statistic.GroupFastFailovers()
+	statistic.RecordHy2PortHop()
+	statistic.RecordGroupFastFailover()
+
+	mux := router(false, "diag-secret", "", Cors{})
+
+	unauth := httptest.NewRecorder()
+	mux.ServeHTTP(unauth, httptest.NewRequest(http.MethodGet, "/yuelink/diagnostics", nil))
+	require.Equal(t, http.StatusUnauthorized, unauth.Code)
+
+	req := httptest.NewRequest(http.MethodGet, "/yuelink/diagnostics", nil)
+	req.Header.Set("Authorization", "Bearer diag-secret")
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	var payload struct {
+		Hy2PortHops        uint64 `json:"hy2_port_hops"`
+		GroupFastFailovers uint64 `json:"group_fast_failovers"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &payload))
+	require.GreaterOrEqual(t, payload.Hy2PortHops, hopBefore+1)
+	require.GreaterOrEqual(t, payload.GroupFastFailovers, foBefore+1)
+}

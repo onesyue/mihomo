@@ -2,6 +2,7 @@ package statistic
 
 import (
 	"os"
+	stdatomic "sync/atomic"
 	"time"
 
 	"github.com/metacubex/mihomo/common/atomic"
@@ -9,7 +10,33 @@ import (
 	"github.com/metacubex/mihomo/component/memory"
 )
 
-var DefaultManager *Manager
+var (
+	DefaultManager     *Manager
+	hy2PortHops        stdatomic.Uint64
+	groupFastFailovers stdatomic.Uint64
+)
+
+// RecordHy2PortHop increments the lock-free global counter of zero-drop
+// Hysteria2 local/remote UDP port hot-rebinds and anti-QoS rotations.
+func RecordHy2PortHop() uint64 {
+	return hy2PortHops.Add(1)
+}
+
+// Hy2PortHops returns the cumulative count of Hysteria2 zero-drop port hops.
+func Hy2PortHops() uint64 {
+	return hy2PortHops.Load()
+}
+
+// RecordGroupFastFailover increments the lock-free global counter of automatic
+// group staggered hedged wins and fast TCP/UDP dial failovers.
+func RecordGroupFastFailover() uint64 {
+	return groupFastFailovers.Add(1)
+}
+
+// GroupFastFailovers returns the cumulative count of automatic group fast failovers.
+func GroupFastFailovers() uint64 {
+	return groupFastFailovers.Load()
+}
 
 func init() {
 	DefaultManager = &Manager{
@@ -88,10 +115,12 @@ func (m *Manager) Snapshot() *Snapshot {
 		return true
 	})
 	return &Snapshot{
-		UploadTotal:   m.uploadTotal.Load(),
-		DownloadTotal: m.downloadTotal.Load(),
-		Connections:   connections,
-		Memory:        m.memory,
+		UploadTotal:        m.uploadTotal.Load(),
+		DownloadTotal:      m.downloadTotal.Load(),
+		Connections:        connections,
+		Memory:             m.memory,
+		Hy2PortHops:        Hy2PortHops(),
+		GroupFastFailovers: GroupFastFailovers(),
 	}
 }
 
@@ -122,8 +151,10 @@ func (m *Manager) handle() {
 }
 
 type Snapshot struct {
-	DownloadTotal int64          `json:"downloadTotal"`
-	UploadTotal   int64          `json:"uploadTotal"`
-	Connections   []*TrackerInfo `json:"connections"`
-	Memory        uint64         `json:"memory"`
+	DownloadTotal      int64          `json:"downloadTotal"`
+	UploadTotal        int64          `json:"uploadTotal"`
+	Connections        []*TrackerInfo `json:"connections"`
+	Memory             uint64         `json:"memory"`
+	Hy2PortHops        uint64         `json:"hy2_port_hops"`
+	GroupFastFailovers uint64         `json:"group_fast_failovers"`
 }

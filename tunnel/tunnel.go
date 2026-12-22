@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	stdatomic "sync/atomic"
 	"time"
 
 	"github.com/metacubex/mihomo/common/atomic"
@@ -68,7 +69,8 @@ var (
 	snifferDispatcher *sniffer.Dispatcher
 	sniffingEnable    = false
 
-	ruleUpdateCallback = utils.NewCallback[P.RuleProvider]()
+	ruleUpdateCallback   = utils.NewCallback[P.RuleProvider]()
+	ruleProvidersVersion stdatomic.Uint64
 )
 
 type tunnel struct{}
@@ -127,6 +129,10 @@ func (t tunnel) Providers() map[string]P.ProxyProvider {
 
 func (t tunnel) RuleProviders() map[string]P.RuleProvider {
 	return ruleProviders
+}
+
+func (t tunnel) RuleProvidersVersion() uint64 {
+	return ruleProvidersVersion.Load()
 }
 
 func (t tunnel) RuleUpdateCallback() *utils.Callback[P.RuleProvider] {
@@ -227,6 +233,7 @@ func UpdateRules(newRules []C.Rule, newSubRule map[string][]C.Rule, rp map[strin
 	rules = newRules
 	ruleProviders = rp
 	subRules = newSubRule
+	ruleProvidersVersion.Add(1)
 	configMux.Unlock()
 }
 
@@ -601,17 +608,6 @@ func handleTCPConn(connCtx C.ConnContext) {
 		return
 	}
 
-	peekMutex := sync.Mutex{}
-	if !conn.Peeked() {
-		peekMutex.Lock()
-		go func() {
-			defer peekMutex.Unlock()
-			_ = conn.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
-			_, _ = conn.Peek(1)
-			_ = conn.SetReadDeadline(time.Time{})
-		}()
-	}
-
 	proxy, rule, err := resolveMetadata(metadata)
 	if err != nil {
 		log.Warnln("[Metadata] parse failed: %s", err.Error())
@@ -653,9 +649,11 @@ func handleTCPConn(connCtx C.ConnContext) {
 					remoteConn = nil
 				}
 			}()
-			peekMutex.Lock()
-			defer peekMutex.Unlock()
-			peekBytes, _ = conn.Peek(conn.Buffered())
+			if buffered := conn.Buffered(); buffered > 0 {
+				peekBytes, _ = conn.Peek(buffered)
+			} else {
+				peekBytes = nil
+			}
 			_, err = remoteConn.Write(peekBytes)
 			if err != nil {
 				return
@@ -678,10 +676,6 @@ func handleTCPConn(connCtx C.ConnContext) {
 		_ = remoteConn.Close()
 	}(remoteConn)
 
-	_ = conn.SetReadDeadline(time.Now()) // stop unfinished peek
-	peekMutex.Lock()
-	defer peekMutex.Unlock()
-	_ = conn.SetReadDeadline(time.Time{}) // reset
 	handleSocket(conn, remoteConn)
 }
 
