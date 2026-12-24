@@ -165,8 +165,12 @@ func (u *URLTest) healthCheck() {
 }
 
 const (
-	urlTestFailPenaltyMS        uint32 = 180
-	urlTestHistoryWindow               = 4
+	urlTestFailPenaltyMS uint32 = 180
+	urlTestHistoryWindow        = 4
+	// urlTestHysteria2BiasMS penalizes a probed Hysteria2 sample. Its UDP
+	// 0/1-RTT generate_204 RTT reads lower than relay success, so close samples
+	// prefer other transports. 40ms still leaves a clearly faster HY2 selected.
+	urlTestHysteria2BiasMS      uint32 = 40
 	urlTestMaxMeasuredDelay     uint32 = 0xfffe
 	urlTestUntestedDelay        uint32 = 0xffff
 	urlTestQuarantinedDelayBase uint32 = 0x100000
@@ -189,6 +193,9 @@ func (u *URLTest) effectiveDelay(proxy C.Proxy) uint32 {
 	var recentFailCount uint32
 	minDelay := latest
 	maxDelay := latest
+	// Real probes commit delay history with LastDelay. A Hysteria2 type label
+	// with no history is not a completed sample and keeps its raw RTT.
+	sawProbeHistory := false
 
 	if hp, ok := proxy.(testUrlDelayHistoryProvider); ok {
 		history := hp.DelayHistoryForTestUrl(u.testUrl)
@@ -196,6 +203,7 @@ func (u *URLTest) effectiveDelay(proxy C.Proxy) uint32 {
 			history = history[len(history)-urlTestHistoryWindow:]
 		}
 		if len(history) > 0 {
+			sawProbeHistory = true
 			haveSample := false
 			for _, entry := range history {
 				if entry.Delay == 0 || entry.Delay == 0xffff {
@@ -219,6 +227,9 @@ func (u *URLTest) effectiveDelay(proxy C.Proxy) uint32 {
 	}
 
 	effective := uint32(latest) + recentFailCount*urlTestFailPenaltyMS + uint32(maxDelay-minDelay)/2
+	if sawProbeHistory && proxyAdapterType(proxy) == C.Hysteria2 && effective <= urlTestMaxMeasuredDelay-urlTestHysteria2BiasMS {
+		effective += urlTestHysteria2BiasMS
+	}
 	if effective > urlTestMaxMeasuredDelay {
 		return urlTestMaxMeasuredDelay
 	}

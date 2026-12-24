@@ -173,3 +173,61 @@ func TestURLTestEndToEndWithRealAdapterProxyDelayHistory(t *testing.T) {
 	require.Less(t, lossyNode.LastDelayForTestUrl(srv.URL), steadyNode.LastDelayForTestUrl(srv.URL))
 	require.Equal(t, "steady-clean", group.Now())
 }
+
+type typedHistoryProxy struct {
+	*historyMeasuredProxy
+	kind C.AdapterType
+}
+
+func (p *typedHistoryProxy) Type() C.AdapterType { return p.kind }
+
+func newTypedHistoryProxy(name string, kind C.AdapterType, delay uint16, alive bool, samples ...uint16) *typedHistoryProxy {
+	if len(samples) == 0 && delay != 0 && delay != 0xffff {
+		samples = []uint16{delay}
+	}
+	return &typedHistoryProxy{
+		historyMeasuredProxy: &historyMeasuredProxy{
+			measuredProxy: &measuredProxy{name: name, delay: delay, alive: alive},
+			history:       delaysToHistory(samples...),
+		},
+		kind: kind,
+	}
+}
+
+func TestURLTestHysteria2ReliabilityBias(t *testing.T) {
+	// Probed VLESS at 100ms beats probed HY2 at 80ms: 100 < 80+40.
+	vless := newTypedHistoryProxy("vless", C.Vless, 100, true)
+	hy2 := newTypedHistoryProxy("hy2", C.Hysteria2, 80, true)
+	group, _ := measuredGroup(t, []C.Proxy{hy2, vless})
+	require.Equal(t, uint32(100), group.effectiveDelay(vless))
+	require.Equal(t, uint32(120), group.effectiveDelay(hy2))
+	require.Equal(t, "vless", group.Now())
+
+	// HY2 at 80ms still beats VLESS at 160ms: 80+40 = 120 < 160.
+	faster := newTypedHistoryProxy("hy2-fast", C.Hysteria2, 80, true)
+	slower := newTypedHistoryProxy("vless-slow", C.Vless, 160, true)
+	fasterGroup, _ := measuredGroup(t, []C.Proxy{slower, faster})
+	require.Equal(t, uint32(120), fasterGroup.effectiveDelay(faster))
+	require.Equal(t, uint32(160), fasterGroup.effectiveDelay(slower))
+	require.Equal(t, "hy2-fast", fasterGroup.Now())
+
+	// A dead VLESS incumbent fails over to HY2 on the next selection.
+	live := newTypedHistoryProxy("vless-live", C.Vless, 100, true)
+	backup := newTypedHistoryProxy("hy2-backup", C.Hysteria2, 80, true)
+	failGroup, _ := measuredGroup(t, []C.Proxy{live, backup})
+	require.Equal(t, "vless-live", failGroup.Now())
+	live.alive = false
+	failGroup.fastSingle.Reset()
+	require.Equal(t, "hy2-backup", failGroup.Now())
+
+	// Extreme probed HY2 delay clamps to the measured ceiling and stays
+	// strictly ahead of untested and dead sentinels.
+	extreme := newTypedHistoryProxy("hy2-extreme", C.Hysteria2, 65500, true, 0, 0, 10, 65500)
+	untested := newTypedHistoryProxy("untested", C.Vless, 0xffff, true)
+	dead := newTypedHistoryProxy("dead", C.Vless, 0xffff, false)
+	clampGroup, _ := measuredGroup(t, []C.Proxy{dead, untested, extreme})
+	require.Equal(t, urlTestMaxMeasuredDelay, clampGroup.effectiveDelay(extreme))
+	require.Less(t, clampGroup.effectiveDelay(extreme), clampGroup.effectiveDelay(untested))
+	require.Less(t, clampGroup.effectiveDelay(untested), clampGroup.effectiveDelay(dead))
+	require.Equal(t, "hy2-extreme", clampGroup.Now())
+}
