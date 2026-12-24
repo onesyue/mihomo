@@ -62,10 +62,9 @@ func (h *receivedPacketTracker) GetAckFrame() *wire.AckFrame {
 	ack.ECT0 = h.ect0
 	ack.ECT1 = h.ect1
 	ack.ECNCE = h.ecnce
-	h.packetHistory.Backward()(func(r interval) bool {
+	for r := range h.packetHistory.Backward() {
 		ack.AckRanges = append(ack.AckRanges, wire.AckRange{Smallest: r.Start, Largest: r.End})
-		return true
-	})
+	}
 
 	h.lastAck = ack
 	h.hasNewAck = false
@@ -75,6 +74,9 @@ func (h *receivedPacketTracker) GetAckFrame() *wire.AckFrame {
 func (h *receivedPacketTracker) IsPotentiallyDuplicate(pn protocol.PacketNumber) bool {
 	return h.packetHistory.IsPotentiallyDuplicate(pn)
 }
+
+// MaxAckDelay is the maximum time by which we delay sending ACKs.
+const MaxAckDelay = 25 * time.Millisecond
 
 // number of ack-eliciting packets received before sending an ACK
 const packetsBeforeAck = 2
@@ -89,8 +91,7 @@ type appDataReceivedPacketTracker struct {
 	largestObserved protocol.PacketNumber
 	ignoreBelow     protocol.PacketNumber
 
-	maxAckDelay time.Duration
-	ackQueued   bool // true if we need send a new ACK
+	ackQueued bool // true if we need send a new ACK
 
 	ackElicitingPacketsReceivedSinceLastAck int
 	ackAlarm                                monotime.Time
@@ -101,7 +102,6 @@ type appDataReceivedPacketTracker struct {
 func newAppDataReceivedPacketTracker(logger utils.Logger) *appDataReceivedPacketTracker {
 	h := &appDataReceivedPacketTracker{
 		receivedPacketTracker: *newReceivedPacketTracker(),
-		maxAckDelay:           protocol.MaxAckDelay,
 		logger:                logger,
 	}
 	return h
@@ -126,9 +126,9 @@ func (h *appDataReceivedPacketTracker) ReceivedPacket(pn protocol.PacketNumber, 
 	}
 	if !h.ackQueued {
 		// No ACK queued, but we'll need to acknowledge the packet after max_ack_delay.
-		h.ackAlarm = rcvTime.Add(h.maxAckDelay)
+		h.ackAlarm = rcvTime.Add(MaxAckDelay)
 		if h.logger.Debug() {
-			h.logger.Debugf("\tSetting ACK timer to max ack delay: %s", h.maxAckDelay)
+			h.logger.Debugf("\tSetting ACK timer to max ack delay: %s", MaxAckDelay)
 		}
 	}
 	return nil
@@ -219,7 +219,7 @@ func (h *appDataReceivedPacketTracker) GetAckFrame(now monotime.Time, onlyIfQueu
 	if ack == nil {
 		return nil
 	}
-	ack.DelayTime = utils.Max(0, now.Sub(h.largestObservedRcvdTime))
+	ack.DelayTime = max(0, now.Sub(h.largestObservedRcvdTime))
 	h.ackQueued = false
 	h.ackAlarm = 0
 	h.ackElicitingPacketsReceivedSinceLastAck = 0

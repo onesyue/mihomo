@@ -1007,5 +1007,10 @@ func bdpFromRttAndBandwidth(rtt time.Duration, bandwidth Bandwidth) congestion.B
 }
 
 func GetInitialPacketSize(quicConn *quic.Conn) congestion.ByteCount {
-	return congestion.ByteCount(quicConn.Config().InitialPacketSize)
+	// v0.65 keeps a zero InitialPacketSize so the stack can tell "default"
+	// from an explicit floor. The protocol default is 1280.
+	if size := quicConn.Config().InitialPacketSize; size != 0 {
+		return congestion.ByteCount(size)
+	}
+	return congestion.InitialPacketSize
 }

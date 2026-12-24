@@ -1,11 +1,14 @@
 package ackhandler
 
 import (
-	"golang.org/x/exp/slices"
+	"iter"
+	"slices"
 
 	"github.com/metacubex/quic-go/internal/monotime"
 	"github.com/metacubex/quic-go/internal/protocol"
 )
+
+const maxTrackedLostPackets = 64
 
 type lostPacket struct {
 	PacketNumber protocol.PacketNumber
@@ -13,13 +16,11 @@ type lostPacket struct {
 }
 
 type lostPacketTracker struct {
-	maxLength   int
 	lostPackets []lostPacket
 }
 
-func newLostPacketTracker(maxLength int) *lostPacketTracker {
+func newLostPacketTracker() *lostPacketTracker {
 	return &lostPacketTracker{
-		maxLength: maxLength,
 		// Preallocate a small slice only.
 		// Hopefully we won't lose many packets.
 		lostPackets: make([]lostPacket, 0, 4),
@@ -27,7 +28,7 @@ func newLostPacketTracker(maxLength int) *lostPacketTracker {
 }
 
 func (t *lostPacketTracker) Add(p protocol.PacketNumber, sendTime monotime.Time) {
-	if len(t.lostPackets) == t.maxLength {
+	if len(t.lostPackets) == maxTrackedLostPackets {
 		t.lostPackets = t.lostPackets[1:]
 	}
 	t.lostPackets = append(t.lostPackets, lostPacket{
@@ -45,7 +46,7 @@ func (t *lostPacketTracker) Delete(pn protocol.PacketNumber) {
 	})
 }
 
-func (t *lostPacketTracker) All() func(yield func(protocol.PacketNumber, monotime.Time) bool) {
+func (t *lostPacketTracker) All() iter.Seq2[protocol.PacketNumber, monotime.Time] {
 	return func(yield func(protocol.PacketNumber, monotime.Time) bool) {
 		for _, p := range t.lostPackets {
 			if !yield(p.PacketNumber, p.SendTime) {
@@ -69,4 +70,8 @@ func (t *lostPacketTracker) DeleteBefore(ti monotime.Time) {
 		}
 	}
 	t.lostPackets = slices.Delete(t.lostPackets, 0, idx)
+}
+
+func (t *lostPacketTracker) Reset() {
+	t.lostPackets = t.lostPackets[:0]
 }

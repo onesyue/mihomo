@@ -35,9 +35,6 @@ type Unpacker = unpacker
 //go:generate sh -c "go tool mockgen -typed -build_flags=\"-tags=gomock\" -package quic -self_package github.com/metacubex/quic-go -destination mock_packer_test.go github.com/metacubex/quic-go Packer"
 type Packer = packer
 
-//go:generate sh -c "go tool mockgen -typed -build_flags=\"-tags=gomock\" -package quic -self_package github.com/metacubex/quic-go -destination mock_mtu_discoverer_test.go github.com/metacubex/quic-go MTUDiscoverer"
-type MTUDiscoverer = mtuDiscoverer
-
 //go:generate sh -c "go tool mockgen -typed -build_flags=\"-tags=gomock\" -package quic -self_package github.com/metacubex/quic-go -destination mock_conn_runner_test.go github.com/metacubex/quic-go ConnRunner"
 type ConnRunner = connRunner
 

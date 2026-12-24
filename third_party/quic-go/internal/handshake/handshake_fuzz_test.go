@@ -4,10 +4,10 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"github.com/metacubex/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"errors"
-	"github.com/metacubex/tls"
 	"math/big"
 	"net"
 	"testing"
@@ -18,7 +18,7 @@ import (
 	"github.com/metacubex/quic-go/internal/utils"
 	"github.com/metacubex/quic-go/internal/wire"
 
-	"github.com/metacubex/quic-go/testutils/ossfuzzseeds"
+	ossfuzzseeds "github.com/quic-go/go-ossfuzz-seeds"
 )
 
 var (
@@ -185,12 +185,12 @@ func fuzzRunHandshake(
 	}
 
 	serverConf := &tls.Config{
-		MinVersion:       tls.VersionTLS13,
-		Certificates:     []tls.Certificate{*fuzzCert},
-		NextProtos:       []string{fuzzALPN},
-		SessionTicketKey: fuzzSessionTicketKey,
-		ClientAuth:       tlsClientAuth,
+		MinVersion:   tls.VersionTLS13,
+		Certificates: []tls.Certificate{*fuzzCert},
+		NextProtos:   []string{fuzzALPN},
+		ClientAuth:   tlsClientAuth,
 	}
+	serverConf.SetSessionTicketKeys([][32]byte{fuzzSessionTicketKey})
 
 	enable0RTTClient := zeroRTTMode == 1 || zeroRTTMode == 3
 	enable0RTTServer := zeroRTTMode == 2 || zeroRTTMode == 3

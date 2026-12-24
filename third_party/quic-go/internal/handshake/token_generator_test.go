@@ -47,8 +47,7 @@ func TestTokenGeneratorRejectsInvalidTokens(t *testing.T) {
 	tokenGen := newTokenGenerator(t)
 
 	_, err := tokenGen.DecodeToken([]byte("invalid token"))
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "too short")
+	require.ErrorContains(t, err, "too short")
 }
 
 func TestTokenGeneratorDecodingFailed(t *testing.T) {
@@ -57,8 +56,7 @@ func TestTokenGeneratorDecodingFailed(t *testing.T) {
 	invalidToken, err := tokenGen.tokenProtector.NewToken([]byte("foobar"))
 	require.NoError(t, err)
 	_, err = tokenGen.DecodeToken(invalidToken)
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "asn1")
+	require.ErrorContains(t, err, "asn1")
 }
 
 func TestTokenGeneratorAdditionalPayload(t *testing.T) {
@@ -132,7 +130,7 @@ func BenchmarkTokenGeneratorDecodeToken(b *testing.B) {
 	tokenEnc, err := tokenGen.NewRetryToken(addr, connID1, connID2)
 	require.NoError(b, err)
 
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		if _, err := tokenGen.DecodeToken(tokenEnc); err != nil {
 			b.Fatal(err)
 		}

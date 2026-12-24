@@ -15,7 +15,6 @@ type sendConn interface {
 	Close() error
 	LocalAddr() net.Addr
 	RemoteAddr() net.Addr
-	SetRemoteAddr(addr net.Addr)
 	ChangeRemoteAddr(addr net.Addr, info packetInfo)
 
 	capabilities() connCapabilities
@@ -36,14 +35,10 @@ type sconn struct {
 	logger utils.Logger
 
 	// If GSO enabled, and we receive a GSO error for this remote address, GSO is disabled.
-	gotGSOError atomic.Bool
+	gotGSOError bool
 	// Used to catch the error sometimes returned by the first sendmsg call on Linux,
 	// see https://github.com/golang/go/issues/63322.
-	wroteFirstPacket atomic.Bool
-}
-
-type sendConnHolder struct {
-	sendConn
+	wroteFirstPacket bool
 }
 
 var _ sendConn = &sconn{}
@@ -79,13 +74,13 @@ func (c *sconn) Write(p []byte, gsoSize uint16, ecn protocol.ECN) error {
 	err := c.writePacket(p, ai.addr, ai.oob, gsoSize, ecn)
 	if err != nil && isGSOError(err) {
 		// disable GSO for future calls
-		c.gotGSOError.Store(true)
+		c.gotGSOError = true
 		if c.logger.Debug() {
 			c.logger.Debugf("GSO failed when sending to %s", ai.addr)
 		}
 		// send out the packets one by one
 		for len(p) > 0 {
-			l := utils.Min(len(p), int(gsoSize))
+			l := min(len(p), int(gsoSize))
 			if err := c.writePacket(p[:l], ai.addr, ai.oob, 0, ecn); err != nil {
 				return err
 			}
@@ -98,10 +93,10 @@ func (c *sconn) Write(p []byte, gsoSize uint16, ecn protocol.ECN) error {
 
 func (c *sconn) writePacket(p []byte, addr net.Addr, oob []byte, gsoSize uint16, ecn protocol.ECN) error {
 	_, err := c.WritePacket(p, addr, oob, gsoSize, ecn)
-	if err != nil && !c.wroteFirstPacket.Load() && isPermissionError(err) {
+	if err != nil && !c.wroteFirstPacket && isPermissionError(err) {
 		_, err = c.WritePacket(p, addr, oob, gsoSize, ecn)
 	}
-	c.wroteFirstPacket.Store(true)
+	c.wroteFirstPacket = true
 	return err
 }
 
@@ -113,7 +108,7 @@ func (c *sconn) WriteTo(b []byte, addr net.Addr, info packetInfo) error {
 func (c *sconn) capabilities() connCapabilities {
 	capabilities := c.rawConn.capabilities()
 	if capabilities.GSO {
-		capabilities.GSO = !c.gotGSOError.Load()
+		capabilities.GSO = !c.gotGSOError
 	}
 	return capabilities
 }
@@ -123,17 +118,6 @@ func (c *sconn) ChangeRemoteAddr(addr net.Addr, info packetInfo) {
 		addr: addr,
 		oob:  info.OOB(),
 	})
-}
-
-func (c *sconn) SetRemoteAddr(addr net.Addr) {
-	for {
-		ai := c.remoteAddrInfo.Load()                    // load the current value of the pointer, so we can swap it
-		newAi := *ai                                     // make a copy, so we can swap the pointer
-		newAi.addr = addr                                // update the address
-		if c.remoteAddrInfo.CompareAndSwap(ai, &newAi) { // if the pointer was swapped, we're done
-			break
-		}
-	}
 }
 
 func (c *sconn) RemoteAddr() net.Addr { return c.remoteAddrInfo.Load().addr }

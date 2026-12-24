@@ -1,14 +1,13 @@
 package wire
 
 import (
-	"golang.org/x/exp/slices"
 	"io"
 	"math"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/metacubex/quic-go/internal/protocol"
-	"github.com/metacubex/quic-go/internal/utils"
 	"github.com/metacubex/quic-go/quicvarint"
 	"github.com/stretchr/testify/require"
 )
@@ -116,7 +115,7 @@ func TestParseACKUseAckDelayExponent(t *testing.T) {
 	}
 	b, err := f.Append(nil, protocol.Version1)
 	require.NoError(t, err)
-	for i := uint8(0); i < 8; i++ {
+	for i := range uint8(8) {
 		typ, l, err := quicvarint.Parse(b)
 		require.NoError(t, err)
 		var frame AckFrame
@@ -153,7 +152,7 @@ func TestParseACKErrorOnEOF(t *testing.T) {
 	for i := range data {
 		var frame AckFrame
 		_, err := parseAckFrame(&frame, data[:i], FrameTypeAck, protocol.AckDelayExponent, protocol.Version1)
-		require.Equal(t, io.EOF, err)
+		require.ErrorIs(t, err, io.EOF)
 	}
 }
 
@@ -194,7 +193,7 @@ func TestParseACKECNErrorOnEOF(t *testing.T) {
 	for i := range data {
 		var frame AckFrame
 		_, err := parseAckFrame(&frame, data[:i], FrameTypeAckECN, protocol.AckDelayExponent, protocol.Version1)
-		require.Equal(t, io.EOF, err)
+		require.ErrorIs(t, err, io.EOF)
 	}
 }
 
@@ -376,14 +375,14 @@ func testACKTruncate(t *testing.T, origACK AckFrame) {
 		return ack
 	}
 
-	expectedRanges := utils.Min(numRanges, protocol.MaxNumAckRanges)
+	expectedRanges := min(numRanges, protocol.MaxNumAckRanges)
 
 	ack := cloneACK()
 	l := ack.Length(protocol.Version1)
 	ack.Truncate(1000, protocol.Version1)
-	require.Equal(t, expectedRanges, len(ack.AckRanges))
+	require.Len(t, ack.AckRanges, expectedRanges)
 	ack.Truncate(l, protocol.Version1)
-	require.Equal(t, expectedRanges, len(ack.AckRanges))
+	require.Len(t, ack.AckRanges, expectedRanges)
 
 	maxLen := l
 	for {
@@ -409,7 +408,7 @@ func TestACKTooManyRanges(t *testing.T) {
 	var ack AckFrame
 	numRanges := protocol.MaxNumAckRanges + 10
 	ack.AckRanges = make([]AckRange, numRanges)
-	for i := 0; i < numRanges; i++ {
+	for i := range numRanges {
 		ack.AckRanges[numRanges-i-1] = AckRange{Smallest: protocol.PacketNumber(2 * i), Largest: protocol.PacketNumber(2 * i)}
 	}
 	require.True(t, ack.validateAckRanges())
@@ -598,7 +597,7 @@ func benchmarkACKSerialization(b *testing.B, f *AckFrame) {
 	numRanges := len(f.AckRanges)
 
 	buf := make([]byte, 0, 1024)
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		buf = buf[:0]
 		var err error
 		f.Truncate(1000, protocol.Version1)
@@ -609,5 +608,5 @@ func benchmarkACKSerialization(b *testing.B, f *AckFrame) {
 	}
 
 	// the frame should not have been truncated
-	require.Equal(b, numRanges, len(f.AckRanges))
+	require.Len(b, f.AckRanges, numRanges)
 }

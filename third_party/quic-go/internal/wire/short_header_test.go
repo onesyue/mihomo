@@ -41,7 +41,7 @@ func TestParseShortHeaderReservedBitsSet(t *testing.T) {
 		0x13, 0x37,
 	}
 	_, pn, _, _, err := ParseShortHeader(data, 4)
-	require.EqualError(t, err, ErrInvalidReservedBits.Error())
+	require.ErrorIs(t, err, ErrInvalidReservedBits)
 	require.Equal(t, protocol.PacketNumber(0x1337), pn)
 }
 
@@ -60,7 +60,7 @@ func TestParseShortHeaderErrorsOnEOF(t *testing.T) {
 	require.NoError(t, err)
 	for i := range data {
 		_, _, _, _, err := ParseShortHeader(data[:i], 4)
-		require.EqualError(t, err, io.EOF.Error())
+		require.ErrorIs(t, err, io.EOF)
 	}
 }
 
@@ -95,7 +95,7 @@ func BenchmarkWriteShortHeader(b *testing.B) {
 	buf := make([]byte, 100)
 	connID := protocol.ParseConnectionID([]byte{1, 2, 3, 4, 5, 6})
 
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		var err error
 		buf, err = AppendShortHeader(buf, connID, 1337, protocol.PacketNumberLen4, protocol.KeyPhaseOne)
 		if err != nil {

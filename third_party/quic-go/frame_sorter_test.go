@@ -3,15 +3,13 @@ package quic
 import (
 	rand "crypto/rand"
 	"fmt"
-	mrand "github.com/metacubex/randv2"
-	"golang.org/x/exp/slices"
 	"math"
+	mrand "math/rand/v2"
+	"slices"
 	"testing"
 
+	ossfuzzseeds "github.com/quic-go/go-ossfuzz-seeds"
 	"github.com/metacubex/quic-go/internal/protocol"
-	"github.com/metacubex/quic-go/internal/utils"
-	"github.com/metacubex/quic-go/internal/utils/tree"
-	"github.com/metacubex/quic-go/testutils/ossfuzzseeds"
 
 	"github.com/stretchr/testify/require"
 )
@@ -103,7 +101,7 @@ func TestFrameSorterGapHandling(t *testing.T) {
 	}
 
 	checkQueue := func(t *testing.T, s *frameSorter, m map[protocol.ByteCount][]byte) {
-		require.Equal(t, len(m), len(s.queue))
+		require.Len(t, s.queue, len(m))
 		for offset, data := range m {
 			require.Contains(t, s.queue, offset)
 			require.Equal(t, data, s.queue[offset].Data)
@@ -111,25 +109,18 @@ func TestFrameSorterGapHandling(t *testing.T) {
 	}
 
 	checkGaps := func(t *testing.T, s *frameSorter, expectedGaps []byteInterval) {
-		if s.gapTree.Len() != len(expectedGaps) {
+		if s.gaps.Len() != len(expectedGaps) {
 			fmt.Println("Gaps:")
-			s.gapTree.Ascend(func(n *tree.Node[utils.ByteInterval], i int) bool {
-				gap := n.Value
-				fmt.Printf("\t%d - %d\n", gap.Start, gap.End)
-				return true
-			})
-			require.Equal(t, len(expectedGaps), s.gapTree.Len())
+			for gap := s.gaps.Front(); gap != nil; gap = gap.Next() {
+				fmt.Printf("\t%d - %d\n", gap.Value.Start, gap.Value.End)
+			}
+			require.Equal(t, len(expectedGaps), s.gaps.Len())
 		}
 		var i int
-		s.gapTree.Ascend(func(n *tree.Node[utils.ByteInterval], _ int) bool {
-			gap := n.Value
-			require.Equal(t, utils.ByteInterval{
-				Start: expectedGaps[i].Start,
-				End:   expectedGaps[i].End,
-			}, gap)
+		for gap := s.gaps.Front(); gap != nil; gap = gap.Next() {
+			require.Equal(t, expectedGaps[i], gap.Value)
 			i++
-			return true
-		})
+		}
 	}
 
 	// ---xxx--------------
@@ -1379,10 +1370,10 @@ func TestFrameSorterGapHandling(t *testing.T) {
 
 func TestFrameSorterTooManyGaps(t *testing.T) {
 	s := newFrameSorter()
-	for i := 0; i < protocol.MaxStreamFrameSorterGaps; i++ {
+	for i := range protocol.MaxStreamFrameSorterGaps {
 		require.NoError(t, s.Push([]byte("foobar"), protocol.ByteCount(i*7), nil))
 	}
-	require.Equal(t, protocol.MaxStreamFrameSorterGaps, s.gapTree.Len())
+	require.Equal(t, protocol.MaxStreamFrameSorterGaps, s.gaps.Len())
 	err := s.Push([]byte("foobar"), protocol.ByteCount(protocol.MaxStreamFrameSorterGaps*7)+100, nil)
 	require.EqualError(t, err, "too many gaps in received data")
 }
@@ -1423,7 +1414,7 @@ func testFrameSorterRandomized(t *testing.T, dataLen protocol.ByteCount, injectD
 	random.Read(data)
 
 	frames := make([]frame, num)
-	for i := 0; i < num; i++ {
+	for i := range num {
 		b := make([]byte, dataLen)
 		offset := i * int(dataLen)
 		copy(b, data[offset:offset+int(dataLen)])
@@ -1443,7 +1434,7 @@ func testFrameSorterRandomized(t *testing.T, dataLen protocol.ByteCount, injectD
 		callbacks = append(callbacks, tr)
 	}
 	if injectDuplicates {
-		for i := 0; i < num/10; i++ {
+		for range num / 10 {
 			cb, tr := getFrameSorterTestCallback(t)
 			df := frames[mrand.IntN(len(frames))]
 			require.NoError(t, s.Push(df.data, df.offset, cb))
@@ -1452,7 +1443,7 @@ func testFrameSorterRandomized(t *testing.T, dataLen protocol.ByteCount, injectD
 	}
 	if injectOverlaps {
 		finalOffset := num * dataLen
-		for i := 0; i < num/3; i++ {
+		for range num / 3 {
 			cb, tr := getFrameSorterTestCallback(t)
 			startOffset := protocol.ByteCount(mrand.IntN(int(finalOffset)))
 			endOffset := startOffset + protocol.ByteCount(mrand.IntN(int(finalOffset-startOffset)))
@@ -1460,8 +1451,8 @@ func testFrameSorterRandomized(t *testing.T, dataLen protocol.ByteCount, injectD
 			callbacks = append(callbacks, tr)
 		}
 	}
-	require.Equal(t, 1, s.gapTree.Len())
-	require.Equal(t, utils.ByteInterval{Start: num * dataLen, End: protocol.MaxByteCount}, *s.gapTree.Head())
+	require.Equal(t, 1, s.gaps.Len())
+	require.Equal(t, byteInterval{Start: num * dataLen, End: protocol.MaxByteCount}, s.gaps.Front().Value)
 
 	// read all data
 	var read []byte
@@ -1575,7 +1566,7 @@ func FuzzFrameSorter(f *testing.F) {
 			cb, tr := getFrameSorterTestCallback(t)
 			callbacks = append(callbacks, tr)
 			require.NoError(t, s.Push(streamData[offset:offset+length], protocol.ByteCount(offset), cb))
-			for i := utils.Max(offset, int(readPos)); i < offset+length; i++ {
+			for i := max(offset, int(readPos)); i < offset+length; i++ {
 				received[i] = true
 			}
 		}

@@ -2,9 +2,9 @@ package http3
 
 import (
 	"bytes"
+	"io"
 	"github.com/metacubex/http"
 	"github.com/metacubex/http/httptest"
-	"io"
 	"testing"
 
 	"github.com/metacubex/quic-go"

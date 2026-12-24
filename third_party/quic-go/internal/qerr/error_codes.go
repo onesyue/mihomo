@@ -1,8 +1,8 @@
 package qerr
 
 import (
-	"fmt"
 	"github.com/metacubex/tls"
+	"fmt"
 )
 
 // TransportErrorCode is a QUIC transport error.

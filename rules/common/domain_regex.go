@@ -2,7 +2,6 @@ package common
 
 import (
 	C "github.com/metacubex/mihomo/constant"
-	"strings"
 
 	"github.com/dlclark/regexp2"
 )
@@ -18,7 +17,9 @@ func (dr *DomainRegex) RuleType() C.RuleType {
 }
 
 func (dr *DomainRegex) Match(metadata *C.Metadata, helper C.RuleMatchHelper) (bool, string) {
-	domain := strings.ToLower(metadata.RuleHost())
+	// IgnoreCase is set at compile time. Do not lowercase the host here:
+	// an explicit (?-i:) group must see the original case.
+	domain := metadata.RuleHost()
 	match, _ := dr.regex.MatchString(domain)
 	return match, dr.adapter
 }

@@ -8,10 +8,10 @@ import (
 	"log"
 	"os"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/metacubex/quic-go/qlogwriter/jsontext"
-	"github.com/metacubex/quic-go/testutils/synctest"
 
 	"github.com/stretchr/testify/require"
 )
@@ -54,7 +54,7 @@ func TestWritingStopping(t *testing.T) {
 	writer := fileSeq.AddProducer()
 	go fileSeq.Run()
 
-	for i := 0; i < 1000; i++ {
+	for i := range 1000 {
 		writer.RecordEvent(testEvent{message: fmt.Sprintf("test message %d", i)})
 	}
 
@@ -98,7 +98,7 @@ func TestRecordCloseRace(t *testing.T) {
 
 		w.block = true
 		const numEvents = eventChanSize + 1
-		for i := 0; i < numEvents; i++ {
+		for i := range numEvents {
 			producer.RecordEvent(testEvent{message: fmt.Sprintf("event %d", i)})
 		}
 
@@ -108,7 +108,7 @@ func TestRecordCloseRace(t *testing.T) {
 		close(w.unblock) // let Run() finish
 		producer.Close()
 
-		for i := 0; i < numEvents; i++ {
+		for i := range numEvents {
 			require.Contains(t, w.String(), fmt.Sprintf(`"message":"event %d"`, i))
 		}
 		require.Contains(t, w.String(), `"message":"last event"`)

@@ -302,12 +302,20 @@ func TestReadsMultipleMessagesInOneBatch(t *testing.T) {
 	require.NoError(t, err)
 	oobConn.batchConn = bc
 
-	for i := 0; i < batchSize+1; i++ {
+	for i := range batchSize + 1 {
 		p, err := oobConn.ReadPacket()
 		require.NoError(t, err)
 		require.Equal(t, fmt.Sprintf("message %d", i), string(p.data))
 	}
 	require.Equal(t, 2, bc.callCounter)
+}
+
+func TestNewConnWithoutNetConn(t *testing.T) {
+	udpConn := newUDPConnLocalhost(t)
+	conn := struct{ OOBCapablePacketConn }{udpConn}
+
+	_, err := newConn(conn, true)
+	require.EqualError(t, err, "quic: OOBCapablePacketConn must implement net.Conn or ReadBatch")
 }
 
 func TestSysConnSendGSO(t *testing.T) {

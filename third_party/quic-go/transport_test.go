@@ -3,15 +3,15 @@ package quic
 import (
 	"bytes"
 	"context"
+	"github.com/metacubex/tls"
 	"errors"
 	"math"
 	"net"
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
-
-	"github.com/metacubex/tls"
 
 	"github.com/metacubex/quic-go/internal/protocol"
 	"github.com/metacubex/quic-go/internal/qerr"
@@ -21,7 +21,6 @@ import (
 	"github.com/metacubex/quic-go/qlogwriter"
 	"github.com/metacubex/quic-go/testutils/events"
 	"github.com/metacubex/quic-go/testutils/simnet"
-	"github.com/metacubex/quic-go/testutils/synctest"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -144,8 +143,7 @@ func TestTransportAndDialConcurrentClose(t *testing.T) {
 	go func() { errChan <- tr.Close() }()
 	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 	defer cancel()
-	_, err := tr.Dial(ctx, server.LocalAddr(), &tls.Config{InsecureSkipVerify: true}, nil)
-	require.Error(t, err)
+	_, err := tr.Dial(ctx, server.LocalAddr(), &tls.Config{}, nil)
 	require.ErrorIs(t, err, ErrTransportClosed)
 	require.NotErrorIs(t, err, context.DeadlineExceeded)
 
@@ -260,8 +258,8 @@ func TestTransportStatelessResetSending(t *testing.T) {
 		require.Equal(t,
 			[]qlogwriter.Event{
 				qlog.PacketDropped{
-					Header:  qlog.PacketHeader{PacketType: qlog.PacketType1RTT},
-					Raw:     qlog.RawInfo{Length: len(smallPacket)},
+					Header:  qlog.PacketHeader{PacketNumber: protocol.InvalidPacketNumber, PacketType: qlog.PacketType1RTT},
+					Raw:     qlog.RawInfo{Length: len(smallPacket), PayloadLength: qlog.OmitLength},
 					Trigger: qlog.PacketDropUnknownConnectionID,
 				},
 			},
@@ -304,7 +302,7 @@ func TestTransportUnparseableQUICPackets(t *testing.T) {
 		require.Equal(t,
 			[]qlogwriter.Event{
 				qlog.PacketDropped{
-					Raw:     qlog.RawInfo{Length: 4},
+					Raw:     qlog.RawInfo{Length: 4, PayloadLength: qlog.OmitLength},
 					Trigger: qlog.PacketDropHeaderParseError,
 				},
 			},
@@ -338,7 +336,7 @@ func TestTransportListening(t *testing.T) {
 		require.Equal(t,
 			[]qlogwriter.Event{
 				qlog.PacketDropped{
-					Raw:     qlog.RawInfo{Length: len(data)},
+					Raw:     qlog.RawInfo{Length: len(data), PayloadLength: qlog.OmitLength},
 					Trigger: qlog.PacketDropUnknownConnectionID,
 				},
 			},
@@ -356,8 +354,8 @@ func TestTransportListening(t *testing.T) {
 		require.Equal(t,
 			[]qlogwriter.Event{
 				qlog.PacketDropped{
-					Header:  qlog.PacketHeader{PacketType: qlog.PacketTypeVersionNegotiation},
-					Raw:     qlog.RawInfo{Length: len(data)},
+					Header:  qlog.PacketHeader{PacketNumber: protocol.InvalidPacketNumber, PacketType: qlog.PacketTypeVersionNegotiation},
+					Raw:     qlog.RawInfo{Length: len(data), PayloadLength: qlog.OmitLength},
 					Trigger: qlog.PacketDropUnexpectedPacket,
 				},
 			},
@@ -366,7 +364,6 @@ func TestTransportListening(t *testing.T) {
 
 		// only a single listener can be set
 		_, err = tr.Listen(&tls.Config{}, nil)
-		require.Error(t, err)
 		require.ErrorIs(t, err, errListenerAlreadySet)
 
 		require.NoError(t, ln.Close())
@@ -389,7 +386,6 @@ func TestTransportNonQUICPackets(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond)
 		defer cancel()
 		_, _, err := tr.ReadNonQUICPacket(ctx, make([]byte, 1024))
-		require.Error(t, err)
 		require.ErrorIs(t, err, context.DeadlineExceeded)
 
 		data := []byte{0 /* don't set the QUIC bit */, 1, 2, 3}
@@ -407,7 +403,7 @@ func TestTransportNonQUICPackets(t *testing.T) {
 		require.Equal(t, addr, clientConn.LocalAddr())
 
 		// now send a lot of packets without reading them
-		for i := 0; i < 2*maxQueuedNonQUICPackets; i++ {
+		for i := range 2 * maxQueuedNonQUICPackets {
 			data := append([]byte{0 /* don't set the QUIC bit */, uint8(i)}, bytes.Repeat([]byte{uint8(i)}, 1000)...)
 			_, err = clientConn.WriteTo(data, tr.Conn.LocalAddr())
 			require.NoError(t, err)
@@ -439,7 +435,6 @@ func TestTransportFaultySyscallConn(t *testing.T) {
 
 	tr := &Transport{Conn: syscallconn}
 	_, err := tr.Listen(&tls.Config{}, nil)
-	require.Error(t, err)
 	require.ErrorIs(t, err, assert.AnError)
 }
 
@@ -577,7 +572,7 @@ func TestTransportDialingVersionNegotiation(t *testing.T) {
 
 	conn := &connTestHooks{
 		handshakeComplete: func() <-chan struct{} { return make(chan struct{}) },
-		run:               func() error { return &errCloseForRecreating{nextPacketNumber: 109, nextVersion: 789} },
+		run:               func() error { return &errSwitchVersion{nextPacketNumber: 109, nextVersion: 789} },
 	}
 	conn2 := &connTestHooks{
 		handshakeComplete: func() <-chan struct{} { return make(chan struct{}) },

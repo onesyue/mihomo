@@ -6,13 +6,13 @@ import (
 	"os"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/metacubex/quic-go/internal/monotime"
 	"github.com/metacubex/quic-go/internal/protocol"
 	"github.com/metacubex/quic-go/internal/utils"
 	"github.com/metacubex/quic-go/internal/wire"
-	"github.com/metacubex/quic-go/testutils/synctest"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -212,7 +212,7 @@ func TestReceiveStreamReadOverlappingData(t *testing.T) {
 
 	// receive the same frame multiple times
 	now := monotime.Now()
-	for j := 0; j < 3; j++ {
+	for range 3 {
 		require.NoError(t, str.handleStreamFrame(&wire.StreamFrame{Data: []byte{0xde, 0xad, 0xbe, 0xef}}, now))
 	}
 	b := make([]byte, 4)
@@ -533,7 +533,7 @@ func TestReceiveStreamImmediateFINs(t *testing.T) {
 	// peeking returns the EOF
 	n, err := (&peekerWithTimeout{Peeker: str, Timeout: time.Second}).Peek(make([]byte, 4))
 	require.ErrorIs(t, err, io.EOF)
-	require.Equal(t, 0, n)
+	require.Zero(t, n)
 
 	// and so does reading
 	n, err = (&readerWithTimeout{Reader: str, Timeout: time.Second}).Read(make([]byte, 4))
@@ -905,7 +905,7 @@ func TestReceiveStreamReset(t *testing.T) {
 
 		// further calls to Read return the error
 		_, err = strWithTimeout.Read([]byte{0})
-		require.Equal(t, &StreamError{StreamID: 42, ErrorCode: 1234, Remote: true}, err)
+		require.ErrorIs(t, err, &StreamError{StreamID: 42, ErrorCode: 1234, Remote: true})
 
 		// further RESET_STREAM frames have no effect
 		require.NoError(t, str.handleResetStreamFrame(
@@ -979,7 +979,7 @@ func TestReceiveStreamConcurrentReads(t *testing.T) {
 			n   int
 			err error
 		}, num)
-		for j := 0; j < num; j++ {
+		for range num {
 			go func() {
 				n, err := str.Read(make([]byte, 8))
 				resultChan <- struct {
@@ -992,7 +992,7 @@ func TestReceiveStreamConcurrentReads(t *testing.T) {
 		synctest.Wait()
 
 		var bytesRead int
-		for j := 0; j < num; j++ {
+		for range num {
 			select {
 			case res := <-resultChan:
 				bytesRead += res.n
@@ -1137,4 +1137,35 @@ func TestReceiveStreamResetStreamAtAfterResetStream(t *testing.T) {
 	n, err = str.Read(b)
 	require.ErrorIs(t, err, &StreamError{StreamID: 42, ErrorCode: 1337, Remote: true})
 	require.Zero(t, n)
+}
+
+func TestReceiveStreamCancelReadAfterResetStreamAt(t *testing.T) {
+	t.Run("Read", func(t *testing.T) {
+		testReceiveStreamCancelReadAfterResetStreamAt(t, (*ReceiveStream).Read)
+	})
+	t.Run("Peek", func(t *testing.T) {
+		testReceiveStreamCancelReadAfterResetStreamAt(t, (*ReceiveStream).Peek)
+	})
+}
+
+func testReceiveStreamCancelReadAfterResetStreamAt(t *testing.T, read func(*ReceiveStream, []byte) (int, error)) {
+	synctest.Test(t, func(t *testing.T) {
+		mockSender := NewMockStreamSender(gomock.NewController(t))
+		str := newReceiveStream(42, mockSender, newTestStreamFlowController(42))
+		require.NoError(t, str.handleResetStreamFrame(
+			&wire.ResetStreamFrame{StreamID: 42, ErrorCode: 1337, FinalSize: 10, ReliableSize: 6},
+			monotime.Now(),
+		))
+
+		errChan := make(chan error, 1)
+		go func() {
+			_, err := read(str, make([]byte, 6))
+			errChan <- err
+		}()
+		synctest.Wait()
+
+		mockSender.EXPECT().onStreamCompleted(protocol.StreamID(42))
+		str.CancelRead(1234)
+		require.ErrorIs(t, <-errChan, &StreamError{StreamID: 42, ErrorCode: 1337, Remote: true})
+	})
 }

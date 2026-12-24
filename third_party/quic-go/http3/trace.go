@@ -1,12 +1,11 @@
 package http3
 
 import (
+	"github.com/metacubex/http/httptrace"
+	"github.com/metacubex/tls"
 	"net"
 	"net/textproto"
 	"time"
-
-	"github.com/metacubex/http/httptrace"
-	"github.com/metacubex/tls"
 
 	"github.com/metacubex/quic-go"
 )
@@ -79,6 +78,14 @@ func traceWroteRequest(trace *httptrace.ClientTrace, err error) {
 	if trace != nil && trace.WroteRequest != nil {
 		trace.WroteRequest(httptrace.WroteRequestInfo{Err: err})
 	}
+}
+
+func traceConnectStart(trace *httptrace.ClientTrace, network, addr string) {
+	// github.com/metacubex/http/httptrace has no ConnectStart.
+}
+
+func traceConnectDone(trace *httptrace.ClientTrace, network, addr string, err error) {
+	// github.com/metacubex/http/httptrace has no ConnectDone.
 }
 
 func traceTLSHandshakeStart(trace *httptrace.ClientTrace) {

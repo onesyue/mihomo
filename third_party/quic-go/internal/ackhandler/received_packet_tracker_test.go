@@ -55,11 +55,11 @@ func TestAppDataReceivedPacketTrackerECN(t *testing.T) {
 
 	require.NoError(t, tr.ReceivedPacket(0, protocol.ECT0, monotime.Now(), true))
 	pn := protocol.PacketNumber(1)
-	for j := 0; j < 2; j++ {
+	for range 2 {
 		require.NoError(t, tr.ReceivedPacket(pn, protocol.ECT1, monotime.Now(), true))
 		pn++
 	}
-	for j := 0; j < 3; j++ {
+	for range 3 {
 		require.NoError(t, tr.ReceivedPacket(pn, protocol.ECNCE, monotime.Now(), true))
 		pn++
 	}
@@ -94,7 +94,7 @@ func TestAppDataReceivedPacketTrackerAlarmTimeout(t *testing.T) {
 
 	rcvTime := now.Add(10 * time.Millisecond)
 	require.NoError(t, tr.ReceivedPacket(2, protocol.ECNNon, rcvTime, true))
-	require.Equal(t, rcvTime.Add(protocol.MaxAckDelay), tr.GetAlarmTimeout())
+	require.Equal(t, rcvTime.Add(MaxAckDelay), tr.GetAlarmTimeout())
 	require.Nil(t, tr.GetAckFrame(monotime.Now(), true))
 
 	// no timeout after the ACK has been dequeued

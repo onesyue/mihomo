@@ -1,7 +1,7 @@
 package protocol
 
 import (
-	"golang.org/x/exp/slices"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -105,7 +105,7 @@ func TestVersionGreasing(t *testing.T) {
 	// make sure that the greased versions are distinct,
 	// allowing for a small number of duplicates
 	var versions []Version
-	for i := 0; i < 25; i++ {
+	for range 25 {
 		versions = GetGreasedVersions(versions)
 	}
 	slices.Sort(versions)
@@ -125,7 +125,7 @@ func TestVersionGreasing(t *testing.T) {
 	}
 
 	var greasedVersionFirst, greasedVersionLast, greasedVersionMiddle int
-	for i := 0; i < 100; i++ {
+	for range 100 {
 		greased := GetGreasedVersions(supported)
 		require.Len(t, greased, 4)
 

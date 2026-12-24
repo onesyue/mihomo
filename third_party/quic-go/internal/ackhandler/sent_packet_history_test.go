@@ -1,6 +1,7 @@
 package ackhandler
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/metacubex/quic-go/internal/protocol"
@@ -10,15 +11,14 @@ import (
 )
 
 func ackElicitingPacket() *packet {
-	return &packet{StreamFrames: []StreamFrame{{Frame: &wire.StreamFrame{StreamID: 1}}}}
+	return &packet{EncryptionLevel: protocol.Encryption1RTT, StreamFrames: []StreamFrame{{Frame: &wire.StreamFrame{StreamID: 1}}}}
 }
 
 func (h *sentPacketHistory) getPacketNumbers() []protocol.PacketNumber {
 	pns := make([]protocol.PacketNumber, 0, len(h.packets))
-	h.Packets()(func(pn protocol.PacketNumber, p *packet) bool {
+	for pn := range h.Packets() {
 		pns = append(pns, pn)
-		return true
-	})
+	}
 	return pns
 }
 
@@ -32,7 +32,7 @@ func TestSentPacketHistoryPacketTracking(t *testing.T) {
 }
 
 func testSentPacketHistoryPacketTracking(t *testing.T, firstPacketAckEliciting bool) {
-	hist := newSentPacketHistory(true)
+	hist := newSentPacketHistory()
 
 	require.False(t, hist.HasOutstandingPackets())
 	if firstPacketAckEliciting {
@@ -45,7 +45,7 @@ func testSentPacketHistoryPacketTracking(t *testing.T, firstPacketAckEliciting b
 	hist.SentPacket(1, ackElicitingPacket())
 	hist.SentPacket(2, ackElicitingPacket())
 	require.Equal(t, []protocol.PacketNumber{0, 1, 2}, hist.getPacketNumbers())
-	require.Empty(t, slicesCollect(hist.SkippedPackets()))
+	require.Empty(t, slices.Collect(hist.SkippedPackets()))
 	require.Equal(t, 3, hist.Len())
 	if firstPacketAckEliciting {
 		require.Equal(t, 3, hist.NumOutstanding())
@@ -72,7 +72,7 @@ func testSentPacketHistoryPacketTracking(t *testing.T, firstPacketAckEliciting b
 	hist.SkippedPacket(10)
 	hist.SentPacket(11, ackElicitingPacket())
 	require.Equal(t, []protocol.PacketNumber{0, 1, 2, 3, 4, 5, 6, 8, 9, 11}, hist.getPacketNumbers())
-	require.Equal(t, []protocol.PacketNumber{7, 10}, slicesCollect(hist.SkippedPackets()))
+	require.Equal(t, []protocol.PacketNumber{7, 10}, slices.Collect(hist.SkippedPackets()))
 	require.Equal(t, 12, hist.Len())
 	if firstPacketAckEliciting {
 		require.Equal(t, 7, hist.NumOutstanding())
@@ -82,15 +82,19 @@ func testSentPacketHistoryPacketTracking(t *testing.T, firstPacketAckEliciting b
 }
 
 func TestSentPacketHistoryNonSequentialPacketNumberUse(t *testing.T) {
-	hist := newSentPacketHistory(true)
+	hist := newSentPacketHistory()
+	hist.SkippedPacket(101)
 	hist.SentPacket(100, ackElicitingPacket())
+	hist.SentPacket(102, ackElicitingPacket())
+	require.Equal(t, []protocol.PacketNumber{101}, slices.Collect(hist.SkippedPackets()))
+	require.Equal(t, []protocol.PacketNumber{100, 102}, hist.getPacketNumbers())
 	require.Panics(t, func() {
 		hist.SentPacket(102, ackElicitingPacket())
 	})
 }
 
 func TestSentPacketHistoryRemovePackets(t *testing.T) {
-	hist := newSentPacketHistory(true)
+	hist := newSentPacketHistory()
 
 	hist.SentPacket(0, ackElicitingPacket())
 	hist.SentPacket(1, ackElicitingPacket())
@@ -100,14 +104,14 @@ func TestSentPacketHistoryRemovePackets(t *testing.T) {
 	hist.SkippedPacket(5)
 	hist.SentPacket(6, ackElicitingPacket())
 	require.Equal(t, []protocol.PacketNumber{0, 1, 4, 6}, hist.getPacketNumbers())
-	require.Equal(t, []protocol.PacketNumber{2, 3, 5}, slicesCollect(hist.SkippedPackets()))
+	require.Equal(t, []protocol.PacketNumber{2, 3, 5}, slices.Collect(hist.SkippedPackets()))
 
 	require.NoError(t, hist.Remove(0))
-	require.Equal(t, []protocol.PacketNumber{2, 3, 5}, slicesCollect(hist.SkippedPackets()))
+	require.Equal(t, []protocol.PacketNumber{2, 3, 5}, slices.Collect(hist.SkippedPackets()))
 	require.NoError(t, hist.Remove(1))
 	require.Equal(t, []protocol.PacketNumber{4, 6}, hist.getPacketNumbers())
 	// skipped packets should be preserved
-	require.Equal(t, []protocol.PacketNumber{2, 3, 5}, slicesCollect(hist.SkippedPackets()))
+	require.Equal(t, []protocol.PacketNumber{2, 3, 5}, slices.Collect(hist.SkippedPackets()))
 
 	// add one more packet
 	hist.SentPacket(7, ackElicitingPacket())
@@ -120,7 +124,6 @@ func TestSentPacketHistoryRemovePackets(t *testing.T) {
 
 	// try to remove non-existent packet
 	err := hist.Remove(9)
-	require.Error(t, err)
 	require.EqualError(t, err, "packet 9 not found in sent packet history")
 
 	// only the last 4 skipped packets should be preserved
@@ -128,7 +131,7 @@ func TestSentPacketHistoryRemovePackets(t *testing.T) {
 	hist.SkippedPacket(10)
 	hist.SentPacket(11, ackElicitingPacket())
 	hist.SkippedPacket(12)
-	require.Equal(t, []protocol.PacketNumber{5, 9, 10, 12}, slicesCollect(hist.SkippedPackets()))
+	require.Equal(t, []protocol.PacketNumber{5, 9, 10, 12}, slices.Collect(hist.SkippedPackets()))
 
 	// Remove all packets
 	require.NoError(t, hist.Remove(4))
@@ -136,43 +139,48 @@ func TestSentPacketHistoryRemovePackets(t *testing.T) {
 	require.NoError(t, hist.Remove(8))
 	require.NoError(t, hist.Remove(11))
 	require.Empty(t, hist.getPacketNumbers())
-	require.Len(t, slicesCollect(hist.SkippedPackets()), 4)
+	require.Len(t, slices.Collect(hist.SkippedPackets()), 4)
 	require.False(t, hist.HasOutstandingPackets())
 }
 
 func TestSentPacketHistoryFirstOutstandingPacket(t *testing.T) {
-	hist := newSentPacketHistory(true)
+	hist := newSentPacketHistory()
 
-	pn, p := hist.FirstOutstanding()
+	pn, p := hist.FirstOutstanding(protocol.PacketNumberSpaceAppData)
 	require.Equal(t, protocol.InvalidPacketNumber, pn)
 	require.Nil(t, p)
 
-	hist.SentPacket(2, ackElicitingPacket())
+	p = ackElicitingPacket()
+	p.EncryptionLevel = protocol.EncryptionHandshake
+	hist.SentPacket(1, p)
+	p = ackElicitingPacket()
+	p.EncryptionLevel = protocol.Encryption0RTT
+	hist.SentPacket(2, p)
 	hist.SentPacket(3, ackElicitingPacket())
-	pn, p = hist.FirstOutstanding()
+	pn, p = hist.FirstOutstanding(protocol.PacketNumberSpaceAppData)
 	require.Equal(t, protocol.PacketNumber(2), pn)
 	require.NotNil(t, p)
 
-	// remove the first packet
+	// remove the first application data packet
 	hist.Remove(2)
-	pn, p = hist.FirstOutstanding()
+	pn, p = hist.FirstOutstanding(protocol.PacketNumberSpaceAppData)
 	require.Equal(t, protocol.PacketNumber(3), pn)
 	require.NotNil(t, p)
 
 	// Path MTU packets are not regarded as outstanding
-	hist = newSentPacketHistory(true)
+	hist = newSentPacketHistory()
 	hist.SentPacket(2, ackElicitingPacket())
 	hist.SkippedPacket(3)
 	p = ackElicitingPacket()
 	p.IsPathMTUProbePacket = true
 	hist.SentPacket(4, p)
-	pn, p = hist.FirstOutstanding()
+	pn, p = hist.FirstOutstanding(protocol.PacketNumberSpaceAppData)
 	require.NotNil(t, p)
 	require.Equal(t, protocol.PacketNumber(2), pn)
 }
 
 func TestSentPacketHistoryIterating(t *testing.T) {
-	hist := newSentPacketHistory(true)
+	hist := newSentPacketHistory()
 	hist.SkippedPacket(0)
 	hist.SentPacket(1, ackElicitingPacket())
 	hist.SentPacket(2, ackElicitingPacket())
@@ -180,22 +188,21 @@ func TestSentPacketHistoryIterating(t *testing.T) {
 	hist.SkippedPacket(4)
 	hist.SkippedPacket(5)
 	hist.SentPacket(6, ackElicitingPacket())
-	require.Equal(t, []protocol.PacketNumber{0, 4, 5}, slicesCollect(hist.SkippedPackets()))
+	require.Equal(t, []protocol.PacketNumber{0, 4, 5}, slices.Collect(hist.SkippedPackets()))
 	require.NoError(t, hist.Remove(3))
 
 	var packets []protocol.PacketNumber
-	hist.Packets()(func(pn protocol.PacketNumber, p *packet) bool {
+	for pn, p := range hist.Packets() {
 		require.NotNil(t, p)
 		packets = append(packets, pn)
-		return true
-	})
+	}
 
 	require.Equal(t, []protocol.PacketNumber{1, 2, 6}, packets)
-	require.Equal(t, []protocol.PacketNumber{0, 4, 5}, slicesCollect(hist.SkippedPackets()))
+	require.Equal(t, []protocol.PacketNumber{0, 4, 5}, slices.Collect(hist.SkippedPackets()))
 }
 
 func TestSentPacketHistoryDeleteWhileIterating(t *testing.T) {
-	hist := newSentPacketHistory(true)
+	hist := newSentPacketHistory()
 	hist.SentPacket(0, ackElicitingPacket())
 	hist.SentPacket(1, ackElicitingPacket())
 	hist.SkippedPacket(2)
@@ -204,7 +211,7 @@ func TestSentPacketHistoryDeleteWhileIterating(t *testing.T) {
 	hist.SentPacket(5, ackElicitingPacket())
 
 	var iterations []protocol.PacketNumber
-	hist.Packets()(func(pn protocol.PacketNumber, p *packet) bool {
+	for pn := range hist.Packets() {
 		iterations = append(iterations, pn)
 		switch pn {
 		case 0:
@@ -212,16 +219,15 @@ func TestSentPacketHistoryDeleteWhileIterating(t *testing.T) {
 		case 3:
 			require.NoError(t, hist.Remove(3))
 		}
-		return true
-	})
+	}
 
 	require.Equal(t, []protocol.PacketNumber{0, 1, 3, 5}, iterations)
 	require.Equal(t, []protocol.PacketNumber{1, 5}, hist.getPacketNumbers())
-	require.Equal(t, []protocol.PacketNumber{2, 4}, slicesCollect(hist.SkippedPackets()))
+	require.Equal(t, []protocol.PacketNumber{2, 4}, slices.Collect(hist.SkippedPackets()))
 }
 
 func TestSentPacketHistoryPathProbes(t *testing.T) {
-	hist := newSentPacketHistory(true)
+	hist := newSentPacketHistory()
 	hist.SentPacket(0, ackElicitingPacket())
 	hist.SentPacket(1, ackElicitingPacket())
 	hist.SentPathProbePacket(2, ackElicitingPacket())
@@ -232,7 +238,7 @@ func TestSentPacketHistoryPathProbes(t *testing.T) {
 	getPacketsInHistory := func(t *testing.T) []protocol.PacketNumber {
 		t.Helper()
 		var pns []protocol.PacketNumber
-		hist.Packets()(func(pn protocol.PacketNumber, p *packet) bool {
+		for pn, p := range hist.Packets() {
 			pns = append(pns, pn)
 			switch pn {
 			case 2, 5:
@@ -240,18 +246,16 @@ func TestSentPacketHistoryPathProbes(t *testing.T) {
 			default:
 				require.False(t, p.isPathProbePacket)
 			}
-			return true
-		})
+		}
 		return pns
 	}
 
 	getPacketsInPathProbeHistory := func(t *testing.T) []protocol.PacketNumber {
 		t.Helper()
 		var pns []protocol.PacketNumber
-		hist.PathProbes()(func(pn protocol.PacketNumber, p *packet) bool {
+		for pn := range hist.PathProbes() {
 			pns = append(pns, pn)
-			return true
-		})
+		}
 		return pns
 	}
 
@@ -269,7 +273,7 @@ func TestSentPacketHistoryPathProbes(t *testing.T) {
 	require.Equal(t, []protocol.PacketNumber{2, 5}, getPacketsInPathProbeHistory(t))
 	require.True(t, hist.HasOutstandingPackets())
 	require.True(t, hist.HasOutstandingPathProbes())
-	pn, p := hist.FirstOutstanding()
+	pn, p := hist.FirstOutstanding(protocol.PacketNumberSpaceAppData)
 	require.Equal(t, protocol.PacketNumber(4), pn)
 	require.NotNil(t, p)
 	pn, p = hist.FirstOutstandingPathProbe()
@@ -297,7 +301,7 @@ func TestSentPacketHistoryPathProbes(t *testing.T) {
 	require.NoError(t, hist.Remove(5))
 	require.Empty(t, getPacketsInHistory(t))
 	require.False(t, hist.HasOutstandingPackets())
-	pn, p = hist.FirstOutstanding()
+	pn, p = hist.FirstOutstanding(protocol.PacketNumberSpaceAppData)
 	require.Equal(t, protocol.InvalidPacketNumber, pn)
 	require.Nil(t, p)
 
@@ -311,7 +315,7 @@ func TestSentPacketHistoryPathProbes(t *testing.T) {
 
 	hist.RemovePathProbe(6)
 	require.False(t, hist.HasOutstandingPackets())
-	pn, p = hist.FirstOutstanding()
+	pn, p = hist.FirstOutstanding(protocol.PacketNumberSpaceAppData)
 	require.Equal(t, protocol.InvalidPacketNumber, pn)
 	require.Nil(t, p)
 	require.False(t, hist.HasOutstandingPathProbes())
@@ -321,7 +325,7 @@ func TestSentPacketHistoryPathProbes(t *testing.T) {
 }
 
 func TestSentPacketHistoryDifference(t *testing.T) {
-	hist := newSentPacketHistory(true)
+	hist := newSentPacketHistory()
 	hist.SentPacket(0, &packet{})
 	hist.SentPacket(1, ackElicitingPacket())
 	hist.SentPacket(2, ackElicitingPacket())

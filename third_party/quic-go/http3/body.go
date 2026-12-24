@@ -7,16 +7,15 @@ import (
 	"sync"
 
 	"github.com/metacubex/quic-go"
-	"github.com/metacubex/quic-go/internal/utils"
 )
 
 // Settingser allows waiting for and retrieving the peer's HTTP/3 settings.
 type Settingser interface {
 	// ReceivedSettings returns a channel that is closed once the peer's SETTINGS frame was received.
-	// Settings can be obtained from the Settings method after the channel was closed.
+	// The settings can be obtained from [Settingser.Settings] after the channel is closed.
 	ReceivedSettings() <-chan struct{}
 	// Settings returns the settings received on this connection.
-	// It is only valid to call this function after the channel returned by ReceivedSettings was closed.
+	// It is only valid to call this method after the channel returned by [Settingser.ReceivedSettings] is closed.
 	Settings() *Settings
 }
 
@@ -62,14 +61,19 @@ func (r *body) Read(b []byte) (int, error) {
 		return 0, err
 	}
 	if r.hasContentLength {
-		b = b[:utils.Min(int64(len(b)), r.remainingContentLength)]
+		b = b[:min(int64(len(b)), r.remainingContentLength)]
 	}
 	n, err := r.str.Read(b)
 	r.remainingContentLength -= int64(n)
 	if err := r.checkContentLengthViolation(); err != nil {
 		return n, err
 	}
-	return n, maybeReplaceError(err)
+	// The peer ended the stream before sending as much content as it announced.
+	// There's nothing left to reset at this point, so only surface the error, like net/http does.
+	if err == io.EOF && r.hasContentLength && r.remainingContentLength > 0 {
+		return n, io.ErrUnexpectedEOF
+	}
+	return n, err
 }
 
 func (r *body) Close() error {
@@ -119,7 +123,7 @@ func (r *hijackableBody) Read(b []byte) (int, error) {
 	if err != nil {
 		r.requestDone()
 	}
-	return n, maybeReplaceError(err)
+	return n, err
 }
 
 func (r *hijackableBody) requestDone() {

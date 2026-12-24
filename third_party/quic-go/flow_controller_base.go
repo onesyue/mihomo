@@ -64,21 +64,11 @@ func (c *receiveFlowController) maybeAdjustWindowSize(now monotime.Time) {
 	}
 
 	fraction := float64(bytesReadInEpoch) / float64(c.receiveWindowSize)
-	elapsed := now.Sub(c.epochStartTime)
-	if elapsed < time.Duration(4*fraction*float64(rtt)) {
+	if now.Sub(c.epochStartTime) < time.Duration(4*fraction*float64(rtt)) {
 		// window is consumed too fast, try to increase the window size
-		multiplier := protocol.ByteCount(2)
-		if elapsed < time.Duration(2*fraction*float64(rtt)) {
-			multiplier = 4
-		}
-		newSize := utils.Min(multiplier*c.receiveWindowSize, c.maxReceiveWindowSize)
+		newSize := min(2*c.receiveWindowSize, c.maxReceiveWindowSize)
 		if newSize > c.receiveWindowSize && (c.allowWindowIncrease == nil || c.allowWindowIncrease(newSize-c.receiveWindowSize)) {
 			c.receiveWindowSize = newSize
-		} else if multiplier == 4 {
-			fallbackSize := utils.Min(2*c.receiveWindowSize, c.maxReceiveWindowSize)
-			if fallbackSize > c.receiveWindowSize && (c.allowWindowIncrease == nil || c.allowWindowIncrease(fallbackSize-c.receiveWindowSize)) {
-				c.receiveWindowSize = fallbackSize
-			}
 		}
 	}
 	c.startNewAutoTuningEpoch(now)

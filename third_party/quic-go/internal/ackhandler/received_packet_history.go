@@ -1,10 +1,10 @@
 package ackhandler
 
 import (
-	"golang.org/x/exp/slices"
+	"iter"
+	"slices"
 
 	"github.com/metacubex/quic-go/internal/protocol"
-	"github.com/metacubex/quic-go/internal/utils"
 )
 
 // interval is an interval from one PacketNumber to the other
@@ -110,7 +110,7 @@ func (h *receivedPacketHistory) DeleteBelow(p protocol.PacketNumber) {
 }
 
 // Backward returns an iterator over the ranges in reverse order
-func (h *receivedPacketHistory) Backward() func(yield func(interval) bool) {
+func (h *receivedPacketHistory) Backward() iter.Seq[interval] {
 	return func(yield func(interval) bool) {
 		for i := len(h.ranges) - 1; i >= 0; i-- {
 			if !yield(h.ranges[i]) {
@@ -124,7 +124,7 @@ func (h *receivedPacketHistory) HighestMissingUpTo(p protocol.PacketNumber) prot
 	if len(h.ranges) == 0 || (h.deletedBelow != protocol.InvalidPacketNumber && p < h.deletedBelow) {
 		return protocol.InvalidPacketNumber
 	}
-	p = utils.Min(h.ranges[len(h.ranges)-1].End, p)
+	p = min(h.ranges[len(h.ranges)-1].End, p)
 	for i := len(h.ranges) - 1; i >= 0; i-- {
 		r := h.ranges[i]
 		if p >= r.Start && p <= r.End { // p is contained in this range

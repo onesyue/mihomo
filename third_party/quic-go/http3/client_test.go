@@ -4,14 +4,14 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"io"
+	mrand "math/rand/v2"
 	"github.com/metacubex/http"
 	"github.com/metacubex/http/httptest"
-	mrand "github.com/metacubex/randv2"
-	"io"
 	"testing"
 	"time"
 
-	"github.com/metacubex/qpack"
+	"github.com/quic-go/qpack"
 	"github.com/metacubex/quic-go"
 	"github.com/metacubex/quic-go/http3/qlog"
 	"github.com/metacubex/quic-go/qlogwriter"
@@ -39,7 +39,9 @@ func testClientSettings(t *testing.T, enableDatagrams bool, other map[uint64]uin
 
 	var eventRecorder events.Recorder
 	clientConn, serverConn := newConnPair(t, withClientRecorder(&eventRecorder))
-	tr.NewClientConn(clientConn)
+	cc := tr.NewClientConn(clientConn)
+	require.Equal(t, clientConn.LocalAddr(), cc.LocalAddr())
+	require.Equal(t, clientConn.RemoteAddr(), cc.RemoteAddr())
 
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
@@ -58,25 +60,36 @@ func testClientSettings(t *testing.T, enableDatagrams bool, other map[uint64]uin
 	require.Equal(t, settingsFrame.Datagram, enableDatagrams)
 	require.Equal(t, settingsFrame.Other, other)
 
-	var datagramValue *bool
+	datagramValue := int64(-1)
 	if enableDatagrams {
-		datagramValue = pointer(true)
+		datagramValue = 1
 	}
 	require.Equal(t,
 		[]qlogwriter.Event{
 			qlog.FrameCreated{
 				StreamID: str.StreamID(),
-				Raw:      qlog.RawInfo{Length: 10},
+				Raw:      qlog.RawInfo{Length: 10, PayloadLength: qlog.OmitLength},
 				Frame: qlog.Frame{
 					Frame: qlog.SettingsFrame{
 						MaxFieldSectionSize: defaultMaxResponseHeaderBytes,
 						Datagram:            datagramValue,
+						ExtendedConnect:     -1,
 						Other:               other,
 					},
 				},
 			},
 		},
 		filterQlogEventsForFrame(eventRecorder.Events(qlog.FrameCreated{}), qlog.SettingsFrame{}),
+	)
+	require.Equal(t,
+		[]qlogwriter.Event{
+			qlog.StreamTypeSet{
+				Initiator:  qlog.InitiatorLocal,
+				StreamID:   str.StreamID(),
+				StreamType: qlog.StreamTypeControl,
+			},
+		},
+		eventRecorder.Events(qlog.StreamTypeSet{}),
 	)
 }
 
@@ -87,7 +100,7 @@ func encodeResponse(t *testing.T, status int) []byte {
 	buf := &bytes.Buffer{}
 	rstr := NewMockDatagramStream(mockCtrl)
 	rstr.EXPECT().StreamID().Return(quic.StreamID(42)).AnyTimes()
-	rstr.EXPECT().Write(gomock.Any()).Do(buf.Write).AnyTimes()
+	rstr.EXPECT().Write(gomock.Any()).DoAndReturn(buf.Write).AnyTimes()
 	rw := newResponseWriter(newStream(rstr, nil, nil, func(io.Reader, *headersFrame) error { return nil }, nil), nil, false, nil)
 	rw.WriteHeader(status)
 	rw.Flush()
@@ -192,7 +205,7 @@ func TestClientRequestError(t *testing.T) {
 
 	req, err := http.NewRequest(http.MethodGet, "http://quic-go.net", nil)
 	require.NoError(t, err)
-	for i := 0; i < 1000; i++ {
+	for range 1000 {
 		req.Header.Add(randomString(50), randomString(50))
 	}
 
@@ -386,6 +399,36 @@ func testClientExtendedConnect(t *testing.T, enabled bool) {
 	}
 }
 
+func TestClientExtendedConnectCancelBeforeSettings(t *testing.T) {
+	clientConn, _ := newConnPair(t)
+
+	cc := (&Transport{}).NewClientConn(clientConn)
+	ctx, cancel := context.WithCancel(context.Background())
+	req, err := http.NewRequestWithContext(ctx, http.MethodConnect, "http://quic-go.net", nil)
+	require.NoError(t, err)
+	req.Proto = "connect"
+
+	errChan := make(chan error)
+	go func() {
+		_, err := cc.RoundTrip(req)
+		errChan <- err
+	}()
+
+	select {
+	case <-errChan:
+		t.Fatal("RoundTrip should have blocked until SETTINGS were received")
+	case <-time.After(scaleDuration(10 * time.Millisecond)):
+	}
+
+	cancel()
+	select {
+	case err := <-errChan:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(time.Second):
+		t.Fatal("timeout")
+	}
+}
+
 func TestClient1xxHandling(t *testing.T) {
 	t.Run("a few early hints", func(t *testing.T) {
 		testClient1xxHandling(t, max1xxResponses, http.StatusOK, false)
@@ -402,11 +445,11 @@ func testClient1xxHandling(t *testing.T, numEarlyHints int, terminalStatus int, 
 	var rspBuf bytes.Buffer
 	rstr := NewMockDatagramStream(gomock.NewController(t))
 	rstr.EXPECT().StreamID().Return(quic.StreamID(42)).AnyTimes()
-	rstr.EXPECT().Write(gomock.Any()).Do(rspBuf.Write).AnyTimes()
+	rstr.EXPECT().Write(gomock.Any()).DoAndReturn(rspBuf.Write).AnyTimes()
 	rw := newResponseWriter(newStream(rstr, nil, nil, func(io.Reader, *headersFrame) error { return nil }, nil), nil, false, nil)
 	rw.header.Add("Link", "foo")
 	rw.header.Add("Link", "bar")
-	for i := 0; i < numEarlyHints; i++ {
+	for range numEarlyHints {
 		rw.WriteHeader(http.StatusEarlyHints)
 	}
 	rw.WriteHeader(terminalStatus)
@@ -463,13 +506,20 @@ func TestClientGzip(t *testing.T) {
 	gzippedFoobar := buf.Bytes()
 
 	t.Run("gzipped", func(t *testing.T) {
-		testClientGzip(t, gzippedFoobar, []byte("foobar"), false, true)
+		testClientGzip(t, gzippedFoobar, []byte("foobar"), false, true, http.MethodGet, http.StatusOK)
 	})
 	t.Run("not gzipped", func(t *testing.T) {
-		testClientGzip(t, []byte("foobar"), []byte("foobar"), false, false)
+		testClientGzip(t, []byte("foobar"), []byte("foobar"), false, false, http.MethodGet, http.StatusOK)
 	})
 	t.Run("disable compression", func(t *testing.T) {
-		testClientGzip(t, gzippedFoobar, gzippedFoobar, true, true)
+		testClientGzip(t, gzippedFoobar, gzippedFoobar, true, true, http.MethodGet, http.StatusOK)
+	})
+	t.Run("successful CONNECT", func(t *testing.T) {
+		rsp := testClientGzip(t, gzippedFoobar, gzippedFoobar, false, true, http.MethodConnect, http.StatusOK)
+		require.Equal(t, "gzip", rsp.Header.Get("Content-Encoding"))
+	})
+	t.Run("failed CONNECT", func(t *testing.T) {
+		testClientGzip(t, gzippedFoobar, []byte("foobar"), false, true, http.MethodConnect, http.StatusBadRequest)
 	})
 }
 
@@ -478,13 +528,15 @@ func testClientGzip(t *testing.T,
 	expectedRsp []byte,
 	transportDisableCompression bool,
 	responseAddContentEncoding bool,
-) {
+	method string,
+	status int,
+) *http.Response {
 	var rspBuf bytes.Buffer
 	rstr := NewMockDatagramStream(gomock.NewController(t))
 	rstr.EXPECT().StreamID().Return(quic.StreamID(42)).AnyTimes()
-	rstr.EXPECT().Write(gomock.Any()).Do(rspBuf.Write).AnyTimes()
+	rstr.EXPECT().Write(gomock.Any()).DoAndReturn(rspBuf.Write).AnyTimes()
 	rw := newResponseWriter(newStream(rstr, nil, nil, func(io.Reader, *headersFrame) error { return nil }, nil), nil, false, nil)
-	rw.WriteHeader(http.StatusOK)
+	rw.WriteHeader(status)
 	if responseAddContentEncoding {
 		rw.header.Add("Content-Encoding", "gzip")
 	}
@@ -500,7 +552,7 @@ func testClientGzip(t *testing.T,
 	resultChan := make(chan result)
 	go func() {
 		cc := (&Transport{DisableCompression: transportDisableCompression}).NewClientConn(clientConn)
-		rsp, err := cc.RoundTrip(httptest.NewRequest(http.MethodGet, "http://quic-go.net", nil))
+		rsp, err := cc.RoundTrip(httptest.NewRequest(method, "http://quic-go.net", nil))
 		resultChan <- result{rsp: rsp, err: err}
 	}()
 
@@ -531,10 +583,11 @@ func testClientGzip(t *testing.T,
 		t.Fatal("timeout")
 	}
 
-	require.Equal(t, http.StatusOK, rsp.StatusCode)
+	require.Equal(t, status, rsp.StatusCode)
 	body, err := io.ReadAll(rsp.Body)
 	require.NoError(t, err)
 	require.Equal(t, expectedRsp, body)
+	return rsp
 }
 
 func TestClientRequestCancellation(t *testing.T) {
@@ -663,7 +716,7 @@ func TestClientConnGoAwayConcurrent(t *testing.T) {
 	}
 
 	// Consume both streams the server allows, but keep their receive sides open.
-	for i := 0; i < 2; i++ {
+	for range 2 {
 		str, err := cc.OpenRequestStream(context.Background())
 		require.NoError(t, err)
 		require.NoError(t, str.Close())
@@ -680,7 +733,7 @@ func TestClientConnGoAwayConcurrent(t *testing.T) {
 
 	// Both of these calls will block in OpenStreamSync.
 	errChan := make(chan error, 2)
-	for i := 0; i < 2; i++ {
+	for range 2 {
 		go func() {
 			str, err := cc.OpenRequestStream(context.Background())
 			if err == nil {
@@ -703,7 +756,7 @@ func TestClientConnGoAwayConcurrent(t *testing.T) {
 
 	// The GOAWAY stream ID only applies to requests already in flight. Even though
 	// stream 8 would be below the limit, no new request stream may be opened.
-	for i := 0; i < 2; i++ {
+	for range 2 {
 		select {
 		case err := <-errChan:
 			require.ErrorIs(t, err, errGoAway)

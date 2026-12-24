@@ -20,7 +20,7 @@ type cipherSuiteTLS13 struct {
 	Hash   crypto.Hash
 }
 
-//go:linkname cipherSuitesTLS13 github.com/metacubex/tls.cipherSuitesTLS13
+//go:linkname cipherSuitesTLS13 crypto/tls.cipherSuitesTLS13
 var cipherSuitesTLS13 []unsafe.Pointer
 
 func cipherSuiteTLS13ByID(id uint16) *cipherSuiteTLS13 {
@@ -33,7 +33,7 @@ func cipherSuiteTLS13ByID(id uint16) *cipherSuiteTLS13 {
 	return nil
 }
 
-//go:linkname nextTrafficSecret github.com/metacubex/tls.(*cipherSuiteTLS13).nextTrafficSecret
+//go:linkname nextTrafficSecret crypto/tls.(*cipherSuiteTLS13).nextTrafficSecret
 func nextTrafficSecret(cs *cipherSuiteTLS13, trafficSecret []byte) []byte
 
 func TestHKDF(t *testing.T) {
@@ -66,7 +66,7 @@ func benchmarkHKDFExpandLabel(b *testing.B, cipherSuite uint16, useStdLib bool) 
 	secret := make([]byte, 32)
 	rand.Read(secret)
 
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		if useStdLib {
 			nextTrafficSecret(cs, secret)
 		} else {

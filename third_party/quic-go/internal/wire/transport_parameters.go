@@ -5,15 +5,14 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"golang.org/x/exp/slices"
 	"io"
 	"math"
 	"net/netip"
+	"slices"
 	"time"
 
 	"github.com/metacubex/quic-go/internal/protocol"
 	"github.com/metacubex/quic-go/internal/qerr"
-	"github.com/metacubex/quic-go/internal/utils"
 	"github.com/metacubex/quic-go/quicvarint"
 )
 
@@ -87,7 +86,7 @@ type TransportParameters struct {
 
 	OriginalDestinationConnectionID protocol.ConnectionID
 	InitialSourceConnectionID       protocol.ConnectionID
-	RetrySourceConnectionID         *protocol.ConnectionID // use a pointer here to distinguish zero-length connection IDs from missing transport parameters
+	RetrySourceConnectionID         protocol.ConnectionID // invalid if not sent
 
 	StatelessResetToken     *protocol.StatelessResetToken
 	ActiveConnectionIDLimit uint64
@@ -207,9 +206,8 @@ func (p *TransportParameters) unmarshal(b []byte, sentBy protocol.Perspective, f
 			if paramLen > protocol.MaxConnIDLen {
 				return protocol.ErrInvalidConnectionIDLen
 			}
-			connID := protocol.ParseConnectionID(b[:paramLen])
+			p.RetrySourceConnectionID = protocol.ParseConnectionID(b[:paramLen])
 			b = b[paramLen:]
-			p.RetrySourceConnectionID = &connID
 		case resetStreamAtParameterID, legacyResetStreamAtParameterID:
 			if paramLen != 0 {
 				return fmt.Errorf("wrong length for reset_stream_at: %d (expected empty)", paramLen)
@@ -243,7 +241,7 @@ func (p *TransportParameters) unmarshal(b []byte, sentBy protocol.Perspective, f
 
 	// check that every transport parameter was sent at most once
 	slices.Sort(parameterIDs)
-	for i := 0; i < len(parameterIDs)-1; i++ {
+	for i := range len(parameterIDs) - 1 {
 		if parameterIDs[i] == parameterIDs[i+1] {
 			return fmt.Errorf("received duplicate transport parameter %#x", parameterIDs[i])
 		}
@@ -320,7 +318,7 @@ func (p *TransportParameters) readNumericTransportParameter(b []byte, paramID tr
 			return fmt.Errorf("initial_max_streams_uni too large: %d (maximum %d)", p.MaxUniStreamNum, protocol.MaxStreamCount)
 		}
 	case maxIdleTimeoutParameterID:
-		p.MaxIdleTimeout = utils.Max(protocol.MinRemoteIdleTimeout, time.Duration(val)*time.Millisecond)
+		p.MaxIdleTimeout = max(protocol.MinRemoteIdleTimeout, time.Duration(val)*time.Millisecond)
 	case maxUDPPayloadSizeParameterID:
 		if val < 1200 {
 			return fmt.Errorf("invalid value for max_udp_payload_size: %d (minimum 1200)", val)
@@ -446,7 +444,7 @@ func (p *TransportParameters) Marshal(pers protocol.Perspective) []byte {
 	b = quicvarint.Append(b, uint64(p.InitialSourceConnectionID.Len()))
 	b = append(b, p.InitialSourceConnectionID.Bytes()...)
 	// retry_source_connection_id
-	if pers == protocol.PerspectiveServer && p.RetrySourceConnectionID != nil {
+	if pers == protocol.PerspectiveServer && p.RetrySourceConnectionID.Valid() {
 		b = quicvarint.Append(b, uint64(retrySourceConnectionIDParameterID))
 		b = quicvarint.Append(b, uint64(p.RetrySourceConnectionID.Len()))
 		b = append(b, p.RetrySourceConnectionID.Bytes()...)
@@ -458,6 +456,8 @@ func (p *TransportParameters) Marshal(pers protocol.Perspective) []byte {
 	// QUIC Stream Resets with Partial Delivery
 	if p.EnableResetStreamAt {
 		b = quicvarint.Append(b, uint64(resetStreamAtParameterID))
+		b = quicvarint.Append(b, 0)
+		b = quicvarint.Append(b, uint64(legacyResetStreamAtParameterID))
 		b = quicvarint.Append(b, 0)
 	}
 	if p.MinAckDelay != nil {
@@ -569,7 +569,7 @@ func (p *TransportParameters) ValidForUpdate(saved *TransportParameters) bool {
 func (p *TransportParameters) String() string {
 	logString := "&wire.TransportParameters{OriginalDestinationConnectionID: %s, InitialSourceConnectionID: %s, "
 	logParams := []any{p.OriginalDestinationConnectionID, p.InitialSourceConnectionID}
-	if p.RetrySourceConnectionID != nil {
+	if p.RetrySourceConnectionID.Valid() {
 		logString += "RetrySourceConnectionID: %s, "
 		logParams = append(logParams, p.RetrySourceConnectionID)
 	}

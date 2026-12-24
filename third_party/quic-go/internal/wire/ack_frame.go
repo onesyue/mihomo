@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/metacubex/quic-go/internal/protocol"
-	"github.com/metacubex/quic-go/internal/utils"
 	"github.com/metacubex/quic-go/quicvarint"
 )
 
@@ -65,7 +64,7 @@ func parseAckFrame(frame *AckFrame, b []byte, typ FrameType, ackDelayExponent ui
 	frame.AckRanges = append(frame.AckRanges, AckRange{Smallest: smallest, Largest: largestAcked})
 
 	// read all the other ACK ranges
-	for i := uint64(0); i < numBlocks; i++ {
+	for range numBlocks {
 		g, l, err := quicvarint.Parse(b)
 		if err != nil {
 			return 0, replaceUnexpectedEOF(err)
@@ -130,7 +129,7 @@ func (f *AckFrame) Append(b []byte, _ protocol.Version) ([]byte, error) {
 	b = quicvarint.Append(b, uint64(f.LargestAcked()))
 	b = quicvarint.Append(b, encodeAckDelay(f.DelayTime))
 
-	numRanges := utils.Min(len(f.AckRanges), protocol.MaxNumAckRanges)
+	numRanges := min(len(f.AckRanges), protocol.MaxNumAckRanges)
 	b = quicvarint.Append(b, uint64(numRanges-1))
 
 	// write the first range
@@ -163,7 +162,7 @@ func (f *AckFrame) Length(_ protocol.Version) protocol.ByteCount {
 	lowestInFirstRange := f.AckRanges[0].Smallest
 	length += quicvarint.Len(uint64(largestAcked - lowestInFirstRange))
 
-	for i := 1; i < utils.Min(len(f.AckRanges), protocol.MaxNumAckRanges); i++ {
+	for i := 1; i < min(len(f.AckRanges), protocol.MaxNumAckRanges); i++ {
 		gap, len := f.encodeAckRange(i)
 		length += quicvarint.Len(gap)
 		length += quicvarint.Len(len)
@@ -191,7 +190,7 @@ func (f *AckFrame) numEncodableAckRanges(maxSize protocol.ByteCount) int {
 	if f.ECT0 > 0 || f.ECT1 > 0 || f.ECNCE > 0 {
 		length += 8 + 8 + 8
 	}
-	numRanges := utils.Min(len(f.AckRanges), protocol.MaxNumAckRanges)
+	numRanges := min(len(f.AckRanges), protocol.MaxNumAckRanges)
 	length += 2 * 8 * (numRanges - 1)
 	if protocol.ByteCount(length) <= maxSize {
 		return numRanges

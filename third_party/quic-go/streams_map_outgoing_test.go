@@ -4,15 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	rand "github.com/metacubex/randv2"
+	"math/rand/v2"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/metacubex/quic-go/internal/protocol"
 	"github.com/metacubex/quic-go/internal/qerr"
-	"github.com/metacubex/quic-go/internal/utils"
 	"github.com/metacubex/quic-go/internal/wire"
-	"github.com/metacubex/quic-go/testutils/synctest"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -45,7 +44,7 @@ func testStreamsMapOutgoingOpenAndDelete(t *testing.T, perspective protocol.Pers
 	require.Equal(t, firstStream, str1.id)
 	s, err := m.GetStream(firstStream)
 	require.NoError(t, err)
-	require.Equal(t, s, str1)
+	require.Same(t, str1, s)
 
 	str2, err := m.OpenStream()
 	require.NoError(t, err)
@@ -62,7 +61,6 @@ func testStreamsMapOutgoingOpenAndDelete(t *testing.T, perspective protocol.Pers
 	require.True(t, str2.supportsResetStreamAt)
 
 	err = m.DeleteStream(firstStream + 1337*4)
-	require.Error(t, err)
 	require.ErrorIs(t, err, &qerr.TransportError{ErrorCode: qerr.StreamStateError})
 	require.ErrorContains(t, err, "tried to delete unknown outgoing stream")
 
@@ -217,7 +215,7 @@ func TestStreamsMapOutgoingConcurrentOpenStreamSync(t *testing.T) {
 			err    error
 		}
 		results := make(chan result, 3)
-		for i := 0; i < 3; i++ {
+		for i := range 3 {
 			go func(i int) {
 				str, err := m.OpenStreamSync(context.Background())
 				results <- result{index: i, stream: str, err: err}
@@ -228,7 +226,7 @@ func TestStreamsMapOutgoingConcurrentOpenStreamSync(t *testing.T) {
 		m.SetMaxStream(protocol.FirstOutgoingUniStreamClient + 4)
 		synctest.Wait()
 		received := make(map[protocol.StreamID]struct{})
-		for j := 0; j < 2; j++ {
+		for range 2 {
 			select {
 			case res := <-results:
 				require.NoError(t, res.err)
@@ -286,9 +284,9 @@ func TestStreamsMapOutgoingClosing(t *testing.T) {
 
 		// both stream should be closed
 		assert.True(t, str1.closed)
-		assert.Equal(t, assert.AnError, str1.closeErr)
+		assert.ErrorIs(t, str1.closeErr, assert.AnError)
 		assert.True(t, str2.closed)
-		assert.Equal(t, assert.AnError, str2.closeErr)
+		assert.ErrorIs(t, str2.closeErr, assert.AnError)
 
 		select {
 		case err := <-errChan:
@@ -310,7 +308,7 @@ func TestStreamsMapOutgoingBlockedFrames(t *testing.T) {
 		)
 
 		m.SetMaxStream(protocol.FirstOutgoingBidiStreamClient + 8)
-		for j := 0; j < 3; j++ {
+		for range 3 {
 			_, err := m.OpenStream()
 			require.NoError(t, err)
 		}
@@ -324,14 +322,14 @@ func TestStreamsMapOutgoingBlockedFrames(t *testing.T) {
 		frameQueue = frameQueue[:0]
 
 		// only a single STREAMS_BLOCKED frame is queued per offset
-		for j := 0; j < 5; j++ {
+		for range 5 {
 			_, err = m.OpenStream()
 			require.ErrorIs(t, err, &StreamLimitReachedError{})
 			require.Empty(t, frameQueue)
 		}
 
 		errChan := make(chan error, 3)
-		for j := 0; j < 3; j++ {
+		for range 3 {
 			go func() {
 				_, err := m.OpenStreamSync(context.Background())
 				errChan <- err
@@ -343,7 +341,7 @@ func TestStreamsMapOutgoingBlockedFrames(t *testing.T) {
 		m.SetMaxStream(protocol.FirstOutgoingBidiStreamClient + 16)
 		synctest.Wait()
 
-		for j := 0; j < 2; j++ {
+		for range 2 {
 			select {
 			case err := <-errChan:
 				require.NoError(t, err)
@@ -392,7 +390,7 @@ func TestStreamsMapOutgoingRandomizedOpenStreamSync(t *testing.T) {
 			err error
 		}
 		resultChan := make(chan result, n)
-		for j := 0; j < n; j++ {
+		for range n {
 			go func() {
 				str, err := m.OpenStreamSync(context.Background())
 				resultChan <- result{id: str.id, err: err}
@@ -532,7 +530,7 @@ func TestStreamsMapOutgoingRandomizedWithCancellation(t *testing.T) {
 			t.Logf("setting stream limit to %d", limit)
 			m.SetMaxStream(limit)
 
-			expectedOpened := int((utils.Min(maxStream, limit)-firstStream)/4) + 1
+			expectedOpened := int((min(maxStream, limit)-firstStream)/4) + 1
 			for len(seen) < expectedOpened {
 				select {
 				case res := <-resultChan:
@@ -541,7 +539,7 @@ func TestStreamsMapOutgoingRandomizedWithCancellation(t *testing.T) {
 					} else {
 						require.NoError(t, res.err)
 						require.NotContains(t, seen, res.str.id)
-						require.LessOrEqual(t, res.str.id, utils.Min(maxStream, limit))
+						require.LessOrEqual(t, res.str.id, min(maxStream, limit))
 						seen[res.str.id] = struct{}{}
 					}
 				case <-time.After(time.Second):
@@ -574,7 +572,7 @@ func TestStreamsMapOutgoingRandomizedWithCancellation(t *testing.T) {
 }
 
 func TestStreamsMapConcurrent(t *testing.T) {
-	for i := 0; i < 5; i++ {
+	for i := range 5 {
 		t.Run(fmt.Sprintf("iteration %d", i+1), func(t *testing.T) {
 			testStreamsMapConcurrent(t)
 		})
@@ -595,7 +593,7 @@ func testStreamsMapConcurrent(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		errChan := make(chan error, num)
-		for j := 0; j < num; j++ {
+		for range num {
 			go func() {
 				_, err := m.OpenStreamSync(ctx)
 				errChan <- err
@@ -608,7 +606,7 @@ func testStreamsMapConcurrent(t *testing.T) {
 
 		synctest.Wait()
 
-		for j := 0; j < num; j++ {
+		for range num {
 			select {
 			case err := <-errChan:
 				if err != nil {

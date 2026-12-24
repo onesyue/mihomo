@@ -1,8 +1,8 @@
 package ackhandler
 
 import (
-	rand "github.com/metacubex/randv2"
-	"golang.org/x/exp/slices"
+	"math/rand/v2"
+	"slices"
 	"testing"
 
 	"github.com/metacubex/quic-go/internal/protocol"
@@ -14,24 +14,24 @@ func TestReceivedPacketHistorySingleRange(t *testing.T) {
 	hist := newReceivedPacketHistory()
 
 	require.True(t, hist.ReceivedPacket(4))
-	require.Equal(t, []interval{{Start: 4, End: 4}}, slicesCollect(hist.Backward()))
+	require.Equal(t, []interval{{Start: 4, End: 4}}, slices.Collect(hist.Backward()))
 
 	// add a duplicate packet
 	require.False(t, hist.ReceivedPacket(4))
-	require.Equal(t, []interval{{Start: 4, End: 4}}, slicesCollect(hist.Backward()))
+	require.Equal(t, []interval{{Start: 4, End: 4}}, slices.Collect(hist.Backward()))
 
 	// add a few more packets to extend the range
 	require.True(t, hist.ReceivedPacket(5))
 	require.True(t, hist.ReceivedPacket(6))
-	require.Equal(t, []interval{{Start: 4, End: 6}}, slicesCollect(hist.Backward()))
+	require.Equal(t, []interval{{Start: 4, End: 6}}, slices.Collect(hist.Backward()))
 
 	// add a duplicate within this range
 	require.False(t, hist.ReceivedPacket(5))
-	require.Equal(t, []interval{{Start: 4, End: 6}}, slicesCollect(hist.Backward()))
+	require.Equal(t, []interval{{Start: 4, End: 6}}, slices.Collect(hist.Backward()))
 
 	// extend the range at the front
 	require.True(t, hist.ReceivedPacket(3))
-	require.Equal(t, []interval{{Start: 3, End: 6}}, slicesCollect(hist.Backward()))
+	require.Equal(t, []interval{{Start: 3, End: 6}}, slices.Collect(hist.Backward()))
 }
 
 func TestReceivedPacketHistoryRanges(t *testing.T) {
@@ -48,7 +48,7 @@ func TestReceivedPacketHistoryRanges(t *testing.T) {
 	require.Equal(t, []interval{
 		{Start: 10, End: 10},
 		{Start: 4, End: 4},
-	}, slicesCollect(hist.Backward()))
+	}, slices.Collect(hist.Backward()))
 
 	// create a new range in the middle
 	require.True(t, hist.ReceivedPacket(7))
@@ -56,7 +56,7 @@ func TestReceivedPacketHistoryRanges(t *testing.T) {
 		{Start: 10, End: 10},
 		{Start: 7, End: 7},
 		{Start: 4, End: 4},
-	}, slicesCollect(hist.Backward()))
+	}, slices.Collect(hist.Backward()))
 
 	// create a new range at the front
 	require.True(t, hist.ReceivedPacket(1))
@@ -65,7 +65,7 @@ func TestReceivedPacketHistoryRanges(t *testing.T) {
 		{Start: 7, End: 7},
 		{Start: 4, End: 4},
 		{Start: 1, End: 1},
-	}, slicesCollect(hist.Backward()))
+	}, slices.Collect(hist.Backward()))
 
 	// extend an existing range at the end
 	require.True(t, hist.ReceivedPacket(8))
@@ -74,7 +74,7 @@ func TestReceivedPacketHistoryRanges(t *testing.T) {
 		{Start: 7, End: 8},
 		{Start: 4, End: 4},
 		{Start: 1, End: 1},
-	}, slicesCollect(hist.Backward()))
+	}, slices.Collect(hist.Backward()))
 
 	// extend an existing range at the front
 	require.True(t, hist.ReceivedPacket(6))
@@ -83,7 +83,7 @@ func TestReceivedPacketHistoryRanges(t *testing.T) {
 		{Start: 6, End: 8},
 		{Start: 4, End: 4},
 		{Start: 1, End: 1},
-	}, slicesCollect(hist.Backward()))
+	}, slices.Collect(hist.Backward()))
 
 	// close a range
 	require.True(t, hist.ReceivedPacket(9))
@@ -91,13 +91,13 @@ func TestReceivedPacketHistoryRanges(t *testing.T) {
 		{Start: 6, End: 10},
 		{Start: 4, End: 4},
 		{Start: 1, End: 1},
-	}, slicesCollect(hist.Backward()))
+	}, slices.Collect(hist.Backward()))
 }
 
 func TestReceivedPacketHistoryMaxNumAckRanges(t *testing.T) {
 	hist := newReceivedPacketHistory()
 
-	for i := 0; i < protocol.MaxNumAckRanges; i++ {
+	for i := range protocol.MaxNumAckRanges {
 		require.True(t, hist.ReceivedPacket(protocol.PacketNumber(2*i)))
 	}
 	require.Len(t, hist.ranges, protocol.MaxNumAckRanges)
@@ -113,7 +113,7 @@ func TestReceivedPacketHistoryDeleteBelow(t *testing.T) {
 	hist := newReceivedPacketHistory()
 
 	hist.DeleteBelow(2)
-	require.Empty(t, slicesCollect(hist.Backward()))
+	require.Empty(t, slices.Collect(hist.Backward()))
 
 	require.True(t, hist.ReceivedPacket(2))
 	require.True(t, hist.ReceivedPacket(4))
@@ -128,7 +128,7 @@ func TestReceivedPacketHistoryDeleteBelow(t *testing.T) {
 	require.Equal(t, []interval{
 		{Start: 10, End: 10},
 		{Start: 6, End: 6},
-	}, slicesCollect(hist.Backward()))
+	}, slices.Collect(hist.Backward()))
 
 	// deleting from an existing range
 	require.True(t, hist.ReceivedPacket(7))
@@ -137,15 +137,15 @@ func TestReceivedPacketHistoryDeleteBelow(t *testing.T) {
 	require.Equal(t, []interval{
 		{Start: 10, End: 10},
 		{Start: 7, End: 8},
-	}, slicesCollect(hist.Backward()))
+	}, slices.Collect(hist.Backward()))
 
 	// keep a one-packet range
 	hist.DeleteBelow(10)
-	require.Equal(t, []interval{{Start: 10, End: 10}}, slicesCollect(hist.Backward()))
+	require.Equal(t, []interval{{Start: 10, End: 10}}, slices.Collect(hist.Backward()))
 
 	// delayed packets below deleted ranges are ignored
 	require.False(t, hist.ReceivedPacket(5))
-	require.Equal(t, []interval{{Start: 10, End: 10}}, slicesCollect(hist.Backward()))
+	require.Equal(t, []interval{{Start: 10, End: 10}}, slices.Collect(hist.Backward()))
 }
 
 func TestReceivedPacketHistoryDuplicateDetection(t *testing.T) {
@@ -183,7 +183,7 @@ func TestReceivedPacketHistoryRandomized(t *testing.T) {
 	numLostPackets := rand.IntN(protocol.MaxNumAckRanges)
 	numRcvdPackets := num - numLostPackets
 
-	for i := 0; i < num; i++ {
+	for i := range num {
 		packets[protocol.PacketNumber(i)] = struct{}{}
 	}
 	lostPackets := make([]protocol.PacketNumber, 0, numLostPackets)
@@ -212,7 +212,7 @@ func TestReceivedPacketHistoryRandomized(t *testing.T) {
 		}
 	}
 	var counter int
-	ackRanges := slicesCollect(hist.Backward())
+	ackRanges := slices.Collect(hist.Backward())
 	t.Logf("ACK ranges: %v", ackRanges)
 	require.LessOrEqual(t, len(ackRanges), numLostPackets+1)
 	for _, ackRange := range ackRanges {
@@ -226,7 +226,7 @@ func TestReceivedPacketHistoryRandomized(t *testing.T) {
 	deletedBelow := protocol.PacketNumber(rand.IntN(num * 2 / 3))
 	t.Logf("Deleting below %d", deletedBelow)
 	hist.DeleteBelow(deletedBelow)
-	for pn := protocol.PacketNumber(0); pn < num; pn++ {
+	for pn := range protocol.PacketNumber(num) {
 		if pn < deletedBelow {
 			require.Equal(t, protocol.InvalidPacketNumber, hist.HighestMissingUpTo(pn))
 			continue
@@ -249,7 +249,7 @@ func TestReceivedPacketHistoryRandomized(t *testing.T) {
 func BenchmarkHistoryReceiveSequentialPackets(b *testing.B) {
 	hist := newReceivedPacketHistory()
 	var pn protocol.PacketNumber
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		hist.ReceivedPacket(pn)
 		pn++
 	}
@@ -259,7 +259,7 @@ func BenchmarkHistoryReceiveSequentialPackets(b *testing.B) {
 func BenchmarkHistoryReceiveCommonCase(b *testing.B) {
 	hist := newReceivedPacketHistory()
 	var pn protocol.PacketNumber
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		hist.ReceivedPacket(pn)
 		pn++
 		if pn%2000 == 0 {
@@ -271,7 +271,7 @@ func BenchmarkHistoryReceiveCommonCase(b *testing.B) {
 func BenchmarkHistoryReceiveSequentialPacketsWithGaps(b *testing.B) {
 	hist := newReceivedPacketHistory()
 	var pn protocol.PacketNumber
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		hist.ReceivedPacket(pn)
 		pn += 2
 	}
@@ -288,8 +288,8 @@ func BenchmarkHistoryIsDuplicate(b *testing.B) {
 	b.ReportAllocs()
 	hist := newReceivedPacketHistory()
 	var pn protocol.PacketNumber
-	for i := 0; i < protocol.MaxNumAckRanges; i++ {
-		for j := 0; j < 5; j++ {
+	for range protocol.MaxNumAckRanges {
+		for range 5 {
 			hist.ReceivedPacket(pn)
 			pn++
 		}
@@ -297,7 +297,7 @@ func BenchmarkHistoryIsDuplicate(b *testing.B) {
 	}
 
 	var p protocol.PacketNumber
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		hist.IsPotentiallyDuplicate(p % pn)
 		p++
 	}

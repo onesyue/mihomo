@@ -3,7 +3,7 @@ package quic
 import (
 	"context"
 	"fmt"
-	"golang.org/x/exp/slices"
+	"slices"
 	"sync"
 
 	"github.com/metacubex/quic-go/internal/protocol"

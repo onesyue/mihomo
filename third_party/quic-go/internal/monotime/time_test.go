@@ -2,9 +2,8 @@ package monotime
 
 import (
 	"testing"
+	"testing/synctest"
 	"time"
-
-	"github.com/metacubex/quic-go/testutils/synctest"
 
 	"github.com/stretchr/testify/require"
 )
@@ -66,13 +65,13 @@ func TestConversions(t *testing.T) {
 
 func BenchmarkNow(b *testing.B) {
 	b.Run("Now", func(b *testing.B) {
-		for i := 0; i < b.N; i++ {
+		for b.Loop() {
 			_ = Now()
 		}
 	})
 
 	b.Run("time.Now", func(b *testing.B) {
-		for i := 0; i < b.N; i++ {
+		for b.Loop() {
 			_ = time.Now()
 		}
 	})

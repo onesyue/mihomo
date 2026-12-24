@@ -4,10 +4,10 @@ import (
 	"net"
 	"net/netip"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/metacubex/quic-go/internal/protocol"
-	"github.com/metacubex/quic-go/testutils/synctest"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -84,7 +84,7 @@ func TestSendQueueBlocking(t *testing.T) {
 		}()
 
 		// +1, since one packet will be queued in the Write call
-		for i := 0; i < sendQueueCapacity+1; i++ {
+		for i := range sendQueueCapacity + 1 {
 			require.False(t, q.WouldBlock())
 			q.Send(getPacketWithContents([]byte("foobar")), 10, protocol.ECT1)
 			// make sure that the first packet is actually enqueued in the Write call
@@ -133,7 +133,7 @@ func TestSendQueueBlocking(t *testing.T) {
 		default:
 		}
 
-		for j := 0; j < sendQueueCapacity; j++ {
+		for range sendQueueCapacity {
 			blockWrite <- struct{}{}
 		}
 		synctest.Wait()
@@ -176,7 +176,7 @@ func TestSendQueueWriteError(t *testing.T) {
 		sent := make(chan struct{})
 		go func() {
 			defer close(sent)
-			for j := 0; j < 2*sendQueueCapacity; j++ {
+			for range 2 * sendQueueCapacity {
 				q.Send(getPacketWithContents([]byte("raboof")), 6, protocol.ECNNon)
 			}
 		}()

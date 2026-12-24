@@ -4,14 +4,14 @@ import (
 	"bytes"
 	"crypto/rand"
 	"encoding/binary"
-	mrand "github.com/metacubex/randv2"
 	"io"
+	mrand "math/rand/v2"
 	"testing"
 
 	"github.com/metacubex/quic-go/internal/protocol"
 	"github.com/metacubex/quic-go/internal/utils"
 
-	"github.com/metacubex/quic-go/testutils/ossfuzzseeds"
+	ossfuzzseeds "github.com/quic-go/go-ossfuzz-seeds"
 
 	"github.com/stretchr/testify/require"
 )
@@ -38,7 +38,6 @@ func TestParseConnIDTooLong(t *testing.T) {
 	b = append(b, 21) // dest conn id len
 	b = append(b, make([]byte, 21)...)
 	_, err := ParseConnectionID(b, 4)
-	require.Error(t, err)
 	require.ErrorIs(t, err, protocol.ErrInvalidConnectionIDLen)
 }
 
@@ -56,11 +55,10 @@ func TestParseConnIDEOFLongHeader(t *testing.T) {
 	data := b[:len(b)-2] // cut the packet number
 	_, err = ParseConnectionID(data, 8)
 	require.NoError(t, err)
-	for i := 0; i < 1 /* first byte */ +4 /* version */ +1 /* conn ID lengths */ +6; i++ {
+	for i := range 1 /* first byte */ + 4 /* version */ + 1 /* conn ID lengths */ + 6 {
 		b := make([]byte, i)
 		copy(b, data[:i])
 		_, err := ParseConnectionID(b, 8)
-		require.Error(t, err)
 		require.ErrorIs(t, err, io.EOF)
 	}
 }
@@ -205,7 +203,7 @@ func TestStopParsingWhenEncounteringUnsupportedVersion(t *testing.T) {
 		'f', 'o', 'o', 'b', 'a', 'r', // unspecified bytes
 	}
 	hdr, _, rest, err := ParsePacket(data)
-	require.EqualError(t, err, ErrUnsupportedVersion.Error())
+	require.ErrorIs(t, err, ErrUnsupportedVersion)
 	require.Equal(t, protocol.Version(0xdeadbeef), hdr.Version)
 	require.Equal(t, protocol.ParseConnectionID([]byte{0x1, 0x2, 0x3, 0x4, 0x5, 0x6, 0x7, 0x8}), hdr.DestConnectionID)
 	require.Equal(t, protocol.ParseConnectionID([]byte{0x8, 0x7, 0x6, 0x5, 0x4, 0x3, 0x2, 0x1}), hdr.SrcConnectionID)
@@ -224,7 +222,7 @@ func TestParseLongHeaderWithoutDestinationConnectionID(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, protocol.PacketType0RTT, hdr.Type)
 	require.Equal(t, protocol.ParseConnectionID([]byte{0xde, 0xad, 0xbe, 0xef}), hdr.SrcConnectionID)
-	require.Zero(t, hdr.DestConnectionID)
+	require.Equal(t, protocol.ZeroLengthConnectionID, hdr.DestConnectionID)
 }
 
 func TestParseLongHeaderWithoutSourceConnectionID(t *testing.T) {
@@ -237,7 +235,7 @@ func TestParseLongHeaderWithoutSourceConnectionID(t *testing.T) {
 	data = append(data, []byte{0xde, 0xca, 0xfb, 0xad}...)
 	hdr, _, _, err := ParsePacket(data)
 	require.NoError(t, err)
-	require.Zero(t, hdr.SrcConnectionID)
+	require.Equal(t, protocol.ZeroLengthConnectionID, hdr.SrcConnectionID)
 	require.Equal(t, protocol.ParseConnectionID([]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}), hdr.DestConnectionID)
 }
 
@@ -250,7 +248,7 @@ func TestErrorOnTooLongDestinationConnectionID(t *testing.T) {
 	data = append(data, encodeVarInt(0)...)                                                                   // length
 	data = append(data, []byte{0xde, 0xca, 0xfb, 0xad}...)
 	_, _, _, err := ParsePacket(data)
-	require.EqualError(t, err, protocol.ErrInvalidConnectionIDLen.Error())
+	require.ErrorIs(t, err, protocol.ErrInvalidConnectionIDLen)
 }
 
 func TestParseLongHeaderWith2BytePacketNumber(t *testing.T) {
@@ -308,7 +306,7 @@ func TestRetryPacketTooShortForIntegrityTag(t *testing.T) {
 	data = append(data, []byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}...)
 	// this results in a token length of 0
 	_, _, _, err := ParsePacket(data)
-	require.Equal(t, io.EOF, err)
+	require.ErrorIs(t, err, io.EOF)
 }
 
 func TestTokenLengthTooLarge(t *testing.T) {
@@ -320,7 +318,7 @@ func TestTokenLengthTooLarge(t *testing.T) {
 	data = append(data, []byte{0x12, 0x34}...) // packet number
 
 	_, _, _, err := ParsePacket(data)
-	require.Equal(t, io.EOF, err)
+	require.ErrorIs(t, err, io.EOF)
 }
 
 func TestErrorOn5thOr6thBitSet(t *testing.T) {
@@ -333,7 +331,7 @@ func TestErrorOn5thOr6thBitSet(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, protocol.PacketTypeHandshake, hdr.Type)
 	extHdr, err := hdr.ParseExtended(data)
-	require.EqualError(t, err, ErrInvalidReservedBits.Error())
+	require.ErrorIs(t, err, ErrInvalidReservedBits)
 	require.NotNil(t, extHdr)
 	require.Equal(t, protocol.PacketNumber(0x1234), extHdr.PacketNumber)
 }
@@ -347,7 +345,7 @@ func TestHeaderEOF(t *testing.T) {
 	data = append(data, []byte{0xde, 0xad, 0xbe, 0xef, 0xca, 0xfe, 0x13, 0x37}...) // src conn ID
 	for i := 1; i < len(data); i++ {
 		_, _, _, err := ParsePacket(data[:i])
-		require.Equal(t, io.EOF, err)
+		require.ErrorIs(t, err, io.EOF)
 	}
 }
 
@@ -363,7 +361,7 @@ func TestParseExtendedHeaderEOF(t *testing.T) {
 		hdr, _, _, err := ParsePacket(b)
 		require.NoError(t, err)
 		_, err = hdr.ParseExtended(b)
-		require.Equal(t, io.EOF, err)
+		require.ErrorIs(t, err, io.EOF)
 	}
 }
 
@@ -379,7 +377,7 @@ func TestParseRetryEOF(t *testing.T) {
 		hdr, _, _, err := ParsePacket(data)
 		require.NoError(t, err)
 		_, err = hdr.ParseExtended(data)
-		require.Equal(t, io.EOF, err)
+		require.ErrorIs(t, err, io.EOF)
 	}
 }
 
@@ -420,8 +418,7 @@ func TestCoalescedPacketErrorOnTooSmallPacketNumber(t *testing.T) {
 	}).Append(nil, protocol.Version1)
 	require.NoError(t, err)
 	_, _, _, err = ParsePacket(b)
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "packet length (2 bytes) is smaller than the expected length (3 bytes)")
+	require.ErrorContains(t, err, "packet length (2 bytes) is smaller than the expected length (3 bytes)")
 }
 
 func TestCoalescedPacketErrorOnTooSmallPayload(t *testing.T) {
@@ -455,13 +452,15 @@ func BenchmarkIs0RTTPacket(b *testing.B) {
 	src := mrand.NewChaCha8([32]byte{'f', 'o', 'o', 'b', 'a', 'r'})
 	random := mrand.New(src)
 	packets := make([][]byte, 1024)
-	for i := 0; i < len(packets); i++ {
+	for i := range len(packets) {
 		packets[i] = make([]byte, random.IntN(256))
 		src.Read(packets[i])
 	}
 
-	for i := 0; i < b.N; i++ {
+	var i int
+	for b.Loop() {
 		Is0RTTPacket(packets[i%len(packets)])
+		i++
 	}
 }
 
@@ -497,7 +496,7 @@ func benchmarkInitialPacketParsing(b *testing.B, token []byte) {
 	}
 	data = append(data, make([]byte, 1000)...)
 
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		h, _, _, err := ParsePacket(data)
 		if err != nil {
 			b.Fatal(err)
@@ -528,7 +527,7 @@ func BenchmarkParseRetry(b *testing.B) {
 		b.Fatal(err)
 	}
 
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		h, _, _, err := ParsePacket(data)
 		if err != nil {
 			b.Fatal(err)
@@ -558,7 +557,7 @@ func benchmarkArbitraryHeaderParsing(b *testing.B, destLen, srcLen int) {
 	buf = append(buf, srcConnID...)
 
 	b.ReportAllocs()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		parsed, d, s, err := ParseArbitraryLenConnectionIDs(buf)
 		if err != nil {
 			b.Fatal(err)

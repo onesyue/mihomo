@@ -257,7 +257,7 @@ func BenchmarkParseExtendedHeader(b *testing.B) {
 	}
 	data = append(data, make([]byte, 1231)...)
 
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		hdr, _, _, err := ParsePacket(data)
 		if err != nil {
 			b.Fatal(err)

@@ -6,21 +6,21 @@ import (
 	"crypto"
 	"crypto/ed25519"
 	"crypto/rand"
+	"github.com/metacubex/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"errors"
-	"github.com/metacubex/http"
-	"github.com/metacubex/tls"
 	"io"
 	"math/big"
 	"net"
+	"github.com/metacubex/http"
 	"os"
 	"reflect"
 	"strconv"
 	"testing"
 	"time"
 
-	"github.com/metacubex/qpack"
+	"github.com/quic-go/qpack"
 	"github.com/metacubex/quic-go"
 	"github.com/metacubex/quic-go/http3/qlog"
 	"github.com/metacubex/quic-go/qlogwriter"
@@ -137,8 +137,6 @@ type qlogTrace struct {
 	recorder qlogwriter.Recorder
 }
 
-func (t *qlogTrace) SupportsSchemas(schema string) bool { return true }
-
 func (t *qlogTrace) AddProducer() qlogwriter.Recorder {
 	return t.recorder
 }
@@ -252,7 +250,6 @@ func expectStreamWriteReset(t *testing.T, str quicSendStream, errCode quic.Strea
 		t.Fatal("timeout")
 	}
 	_, err := str.Write([]byte{0})
-	require.Error(t, err)
 	var strErr *quic.StreamError
 	require.ErrorAs(t, err, &strErr)
 	require.Equal(t, errCode, strErr.ErrorCode)

@@ -7,10 +7,7 @@ import (
 	"github.com/metacubex/quic-go/internal/protocol"
 )
 
-var (
-	_ cgInternal.SendAlgorithmEx             = &ccAdapterEx{}
-	_ cgInternal.SendAlgorithmWithDebugInfos = &ccAdapterEx{}
-)
+var _ cgInternal.SendAlgorithmWithDebugInfos = &ccAdapterEx{}
 
 type ccAdapterEx struct {
 	CC congestion.CongestionControlEx
@@ -43,6 +40,8 @@ func (a *ccAdapterEx) OnPacketAcked(number protocol.PacketNumber, ackedBytes pro
 func (a *ccAdapterEx) OnCongestionEvent(number protocol.PacketNumber, lostBytes protocol.ByteCount, priorInFlight protocol.ByteCount) {
 	a.CC.OnCongestionEvent(congestion.PacketNumber(number), congestion.ByteCount(lostBytes), congestion.ByteCount(priorInFlight))
 }
+
+func (a *ccAdapterEx) OnSpuriousLoss(protocol.PacketNumber) {}
 
 func (a *ccAdapterEx) OnCongestionEventEx(priorInFlight protocol.ByteCount, eventTime monotime.Time, ackedPackets []congestion.AckedPacketInfo, lostPackets []congestion.LostPacketInfo) {
 	a.CC.OnCongestionEventEx(congestion.ByteCount(priorInFlight), eventTime, ackedPackets, lostPackets)

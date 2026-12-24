@@ -28,7 +28,6 @@ func BenchmarkConnectionTracing(b *testing.B) {
 		nopWriteCloser(io.Discard),
 		false,
 		protocol.ParseConnectionID([]byte{0xde, 0xad, 0xbe, 0xef}),
-		[]string{EventSchema},
 	)
 	go trace.Run()
 	tracer := trace.AddProducer()
@@ -38,8 +37,9 @@ func BenchmarkConnectionTracing(b *testing.B) {
 	rttStats.UpdateRTT(1337*time.Millisecond, 0)
 	rttStats.UpdateRTT(1000*time.Millisecond, 10*time.Millisecond)
 	rttStats.UpdateRTT(800*time.Millisecond, 100*time.Millisecond)
-	
-	for i := 0; i < b.N; i++ {
+
+	var i int
+	for b.Loop() {
 		i++
 		tracer.RecordEvent(&PacketSent{
 			Header: PacketHeader{
@@ -48,7 +48,7 @@ func BenchmarkConnectionTracing(b *testing.B) {
 				KeyPhaseBit:      KeyPhaseZero,
 				DestConnectionID: srcConnID,
 			},
-			Raw: RawInfo{Length: 1337},
+			Raw: RawInfo{Length: 1337, PayloadLength: OmitLength},
 			ECN: ECT0,
 			Frames: []Frame{
 				{Frame: &AckFrame{AckRanges: []wire.AckRange{{Largest: 12345 + protocol.PacketNumber(2*i), Smallest: 1234 + protocol.PacketNumber(i)}}}},
@@ -74,7 +74,7 @@ func BenchmarkConnectionTracing(b *testing.B) {
 					KeyPhaseBit:      KeyPhaseOne,
 					DestConnectionID: srcConnID,
 				},
-				Raw: RawInfo{Length: 1337},
+				Raw: RawInfo{Length: 1337, PayloadLength: OmitLength},
 				ECN: ECT0,
 				Frames: []Frame{
 					{Frame: &StreamFrame{StreamID: 123, Offset: int64(1234 + protocol.ByteCount(100*i)), Length: 100, Fin: true}},

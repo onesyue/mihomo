@@ -3,14 +3,13 @@ package quic
 import (
 	"errors"
 	"fmt"
-	"golang.org/x/exp/slices"
 	"io"
 	"os"
+	"slices"
 	"strconv"
 
 	"github.com/metacubex/quic-go/internal/protocol"
 	"github.com/metacubex/quic-go/internal/qerr"
-	"github.com/metacubex/quic-go/internal/utils"
 	"github.com/metacubex/quic-go/internal/wire"
 )
 
@@ -52,7 +51,7 @@ func (s *baseCryptoStream) HandleCryptoFrame(f *wire.CryptoFrame) error {
 		// could e.g. be a retransmission
 		return nil
 	}
-	s.highestOffset = utils.Max(s.highestOffset, highestOffset)
+	s.highestOffset = max(s.highestOffset, highestOffset)
 	return s.queue.Push(f.Data, f.Offset, nil)
 }
 
@@ -85,7 +84,7 @@ func (s *baseCryptoStream) HasData() bool {
 
 func (s *baseCryptoStream) PopCryptoFrame(maxLen protocol.ByteCount) *wire.CryptoFrame {
 	f := &wire.CryptoFrame{Offset: s.writeOffset}
-	n := utils.Min(f.MaxDataLen(maxLen), protocol.ByteCount(len(s.writeBuf)))
+	n := min(f.MaxDataLen(maxLen), protocol.ByteCount(len(s.writeBuf)))
 	if n <= 0 {
 		return nil
 	}
@@ -122,7 +121,7 @@ func newInitialCryptoStream(isClient bool) *initialCryptoStream {
 		baseCryptoStream: baseCryptoStream{queue: *newFrameSorter()},
 		scramble:         scramble,
 	}
-	for i := 0; i < len(s.cuts); i++ {
+	for i := range len(s.cuts) {
 		s.cuts[i].start = protocol.InvalidByteCount
 		s.cuts[i].end = protocol.InvalidByteCount
 	}
@@ -165,7 +164,7 @@ func (s *initialCryptoStream) Write(p []byte) (int, error) {
 			start := protocol.ByteCount(echPos + 1)
 			s.cuts[1].start = start
 			// cut somewhere (16 bytes), most likely in the ECH extension value
-			s.cuts[1].end = utils.Min(start+16, s.end)
+			s.cuts[1].end = min(start+16, s.end)
 		}
 		slices.SortFunc(s.cuts[:], func(a, b clientHelloCut) int {
 			if a.start == protocol.InvalidByteCount {
@@ -198,7 +197,7 @@ func (s *initialCryptoStream) PopCryptoFrame(maxLen protocol.ByteCount) *wire.Cr
 				break
 			}
 			f = &wire.CryptoFrame{Offset: c.start}
-			n := utils.Min(f.MaxDataLen(maxLen), c.end-c.start)
+			n := min(f.MaxDataLen(maxLen), c.end-c.start)
 			if n <= 0 {
 				return nil
 			}
@@ -234,7 +233,7 @@ func (s *initialCryptoStream) PopCryptoFrame(maxLen protocol.ByteCount) *wire.Cr
 	if maxOffset == protocol.InvalidByteCount {
 		maxOffset = s.end
 	}
-	n := utils.Min(f.MaxDataLen(maxLen), maxOffset-s.writeOffset)
+	n := min(f.MaxDataLen(maxLen), maxOffset-s.writeOffset)
 	if n <= 0 {
 		return nil
 	}

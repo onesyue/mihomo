@@ -4,11 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
+	"slices"
 	"time"
 
-	"golang.org/x/exp/slices"
-
-	"github.com/metacubex/quic-go/internal/ackhandler"
+	"github.com/metacubex/quic-go/congestion"
 	"github.com/metacubex/quic-go/internal/monotime"
 	"github.com/metacubex/quic-go/internal/protocol"
 	"github.com/metacubex/quic-go/internal/wire"
@@ -42,49 +42,26 @@ func clampRebindDrainDuration(pto time.Duration) time.Duration {
 	return drain
 }
 
-func (c *Conn) storeSendConn(sc sendConn) {
-	c.connPtr.Store(&sendConnHolder{sendConn: sc})
-}
-
-func (c *Conn) sendConn() sendConn {
-	return c.connPtr.Load().sendConn
-}
-
-func (c *Conn) swapSendConn(raw rawConn) {
-	c.sendConnMx.Lock()
-	remoteAddr := c.sendConn().RemoteAddr()
-	newSC := newSendConn(raw, remoteAddr, packetInfo{}, c.logger)
-	c.storeSendConn(newSC)
-	if sq, ok := c.sendQueue.(*sendQueue); ok {
-		sq.SetConn(newSC)
-		c.sendConnMx.Unlock()
-		return
+func udpAddrsSameIP(a, b net.Addr) bool {
+	ua, okA := a.(*net.UDPAddr)
+	ub, okB := b.(*net.UDPAddr)
+	if !okA || !okB || ua == nil || ub == nil {
+		return false
 	}
-	c.sendConnMx.Unlock()
-
-	c.sendQueue.Close()
-	c.sendQueue = newSendQueue(newSC)
-	go func() {
-		if err := c.sendQueue.Run(); err != nil {
-			c.destroyImpl(err)
-		}
-	}()
+	return ua.IP.Equal(ub.IP)
 }
 
-// RebindLocalTransport atomically hot-swaps a client connection's outgoing UDP
-// socket to newTr while keeping the replaced Transport registered for a bounded
-// drain window (clamp(3*PTO, 500ms, 3s)) so in-flight server packets arriving
-// on the old ephemeral UDP port are decrypted and acknowledged with zero loss.
+// RebindLocalTransport hot-swaps a client connection's outgoing UDP socket to
+// newTr. The previous transport stays registered for clamp(3*PTO, 500ms, 3s)
+// so packets still arriving on the old port are acknowledged.
 //
-// When preserveCongestion is true, the active congestion controller (BBR/Cubic)
-// window, pacing state, and RTT estimates are preserved across the rebind, and
-// an immediate 1-RTT packet is emitted from the new local port so a server with
-// DisablePathManager flips its return address in zero extra RTTs.
+// preserveCongestion keeps the active controller and RTT estimate. Hysteria2
+// port hopping passes true. A false value resets congestion the same way a
+// cross-IP migration does: custom BBR receives OnRetransmissionTimeout, and
+// the built-in controller is replaced with Reno.
 //
-// On success (nil error), Conn takes ownership of closing the previous Transport
-// and its underlying net.PacketConn after the drain window elapses (or when Conn
-// closes, whichever comes first). On error, ownership of newTr remains with the
-// caller.
+// On success, Conn closes the previous transport after the drain window.
+// On error, the caller still owns newTr.
 func (c *Conn) RebindLocalTransport(newTr *Transport, preserveCongestion bool) error {
 	if c == nil {
 		return errors.New("quic: nil connection")
@@ -101,14 +78,17 @@ func (c *Conn) RebindLocalTransport(newTr *Transport, preserveCongestion bool) e
 	if err := c.Context().Err(); err != nil {
 		return context.Cause(c.Context())
 	}
-	if err := newTr.initWithConnIDLen(c.srcConnIDLen == 0, c.srcConnIDLen); err != nil {
+	if c.srcConnIDLen > 0 {
+		newTr.ConnectionIDLength = c.srcConnIDLen
+	}
+	if err := newTr.init(c.srcConnIDLen == 0); err != nil {
 		return err
 	}
 	if newTr.connIDLen != c.srcConnIDLen {
 		return fmt.Errorf("quic: transport connection ID length (%d) does not match connection (%d)", newTr.connIDLen, c.srcConnIDLen)
 	}
-	if closeErr := newTr.closeErrValue(); closeErr != nil {
-		return closeErr
+	if newTr.closeErr != nil {
+		return newTr.closeErr
 	}
 
 	req := rebindRequest{
@@ -143,8 +123,8 @@ func (c *Conn) drainPendingRebindRequests() error {
 }
 
 func (c *Conn) handleRebindRequest(req rebindRequest, now monotime.Time) error {
-	if closeErr := req.newTr.closeErrValue(); closeErr != nil {
-		req.errCh <- closeErr
+	if req.newTr.closeErr != nil {
+		req.errCh <- req.newTr.closeErr
 		return nil
 	}
 	newRunner := (*packetHandlerMap)(req.newTr)
@@ -158,22 +138,18 @@ func (c *Conn) handleRebindRequest(req rebindRequest, now monotime.Time) error {
 			return nil
 		}
 	}
-
-	// 1. Register newTr's packetHandlerMap alongside the existing runner so
-	// packets arriving on either UDP port are processed during the drain window.
-	c.connIDGenerator.AddConnRunner(
-		newRunner,
-		connRunnerCallbacks{
-			AddConnectionID:    func(connID protocol.ConnectionID) { newRunner.Add(connID, c) },
-			RemoveConnectionID: newRunner.Remove,
-			ReplaceWithClosed:  newRunner.ReplaceWithClosed,
-		},
-	)
+	if c.primaryPath == nil || c.connIDGenerator == nil {
+		req.errCh <- errors.New("quic: connection is not ready to rebind")
+		return nil
+	}
+	if !c.connIDGenerator.AddConnRunner(newRunner, c.primaryPath) {
+		req.errCh <- errors.New("quic: transport is already registered on connection")
+		return nil
+	}
 	for _, token := range c.connIDManager.ActiveStatelessResetTokens() {
-		newRunner.AddResetToken(token, c)
+		newRunner.AddResetToken(token, c.primaryPath)
 	}
 
-	// 2. Keep the previous runner active for clamp(3*PTO, 500ms, 3s), then close it.
 	oldRunner := c.activeRunner
 	oldTr := c.activeTransport
 	if oldRunner != nil {
@@ -185,71 +161,38 @@ func (c *Conn) handleRebindRequest(req rebindRequest, now monotime.Time) error {
 		})
 	}
 
-	// 3. Atomically switch outgoing packet writes to newTr.
-	c.swapSendConn(req.newTr.conn)
+	remoteAddr := c.conn.RemoteAddr()
+	c.conn = newSendConn(req.newTr.conn, remoteAddr, packetInfo{}, c.logger)
+	c.sendQueue.Close()
+	c.sendQueue = newSendQueue(c.conn)
+	go func() {
+		if err := c.sendQueue.Run(); err != nil {
+			c.destroyImpl(err)
+		}
+	}()
 	c.activeRunner = newRunner
 	c.activeTransport = req.newTr
 	c.hasRebound = true
 
-	// 4. Preserve or reset congestion control, RTT stats, and PMTUD state.
 	if !req.preserveCongestion {
-		initialPacketSize := protocol.ByteCount(c.config.InitialPacketSize)
+		initialPacketSize := protocol.ByteCount(c.config.initialPacketSize())
 		c.sentPacketHandler.MigratedPath(now, initialPacketSize)
-		if resetter, ok := c.sentPacketHandler.(interface {
-			ResetCongestionForMigration(protocol.ByteCount)
-		}); ok {
-			resetter.ResetCongestionForMigration(initialPacketSize)
-		}
 		c.maxPayloadSizeEstimate.Store(uint32(estimateMaxPayloadSize(initialPacketSize)))
-		if c.mtuDiscoverer != nil && c.peerParams != nil {
-			maxPacketSize := protocol.ByteCount(protocol.MaxPacketBufferSize)
-			if c.peerParams.MaxUDPPayloadSize > 0 && c.peerParams.MaxUDPPayloadSize < maxPacketSize {
-				maxPacketSize = c.peerParams.MaxUDPPayloadSize
-			}
-			c.mtuDiscoverer.Reset(now, initialPacketSize, maxPacketSize)
+		if c.mtuDiscoverer != nil {
+			c.mtuDiscoverer.Reset(initialPacketSize, c.maxMTU())
 		}
 	}
 
-	// 5. Emit an immediate 1-RTT packet from the new local UDP port so the server
-	// updates its peer address without waiting for an idle/PTO timer.
-	var sendErr error
-	if c.handshakeComplete && !c.sendQueue.WouldBlock() && c.sentPacketHandler.SendMode(now) != ackhandler.SendAny {
-		sendErr = c.sendImmediateRebind1RTTPacket(now)
-	} else {
-		if !c.hasPending1RTTFramesForRebind() {
-			c.framer.QueueControlFrame(&wire.PingFrame{})
-		}
-		c.pacingDeadline = deadlineSendImmediately
-		c.scheduleSending()
+	if !c.handshakeComplete {
+		c.framer.QueueControlFrame(&wire.PingFrame{})
+	} else if c.retransmissionQueue == nil || !c.retransmissionQueue.HasData(protocol.Encryption1RTT) {
+		c.framer.QueueControlFrame(&wire.PingFrame{})
 	}
+	c.pacingDeadline = deadlineSendImmediately
+	c.scheduleSending()
 
-	req.errCh <- sendErr
-	return sendErr
-}
-
-func (c *Conn) hasPending1RTTFramesForRebind() bool {
-	if c.framer.HasPingQueued() {
-		return true
-	}
-	if c.retransmissionQueue.HasData(protocol.Encryption1RTT) {
-		return true
-	}
-	if c.datagramQueue != nil && c.datagramQueue.HasData() {
-		return true
-	}
-	return false
-}
-
-func (c *Conn) sendImmediateRebind1RTTPacket(now monotime.Time) error {
-	packet, err := c.packer.PackPTOProbePacket(protocol.Encryption1RTT, c.maxPacketSize(), true, now, c.version)
-	if err != nil || packet == nil {
-		return err
-	}
-	if len(packet.longHdrPackets) == 0 && packet.shortHdrPacket == nil {
-		packet.buffer.Release()
-		return nil
-	}
-	return c.sendPackedCoalescedPacket(packet, c.sentPacketHandler.ECNMode(packet.IsOnlyShortHeaderPacket()), now)
+	req.errCh <- nil
+	return nil
 }
 
 func (c *Conn) enqueueDrainingTransport(dt drainingTransport) {
@@ -271,10 +214,12 @@ func (c *Conn) nextRebindDrainDeadline() monotime.Time {
 }
 
 func (c *Conn) detachAndCloseDrainingTransport(dt drainingTransport) {
-	if dt.runner != nil && dt.runner != c.activeRunner {
+	if dt.runner != nil && dt.runner != c.activeRunner && c.connIDGenerator != nil {
 		c.connIDGenerator.RemoveConnRunner(dt.runner)
-		for _, token := range c.connIDManager.ActiveStatelessResetTokens() {
-			dt.runner.RemoveResetToken(token)
+		if c.connIDManager != nil {
+			for _, token := range c.connIDManager.ActiveStatelessResetTokens() {
+				dt.runner.RemoveResetToken(token)
+			}
 		}
 	}
 	if dt.tr != nil && dt.tr != c.activeTransport {
@@ -305,4 +250,47 @@ func (c *Conn) retireAllDrainingTransports() {
 		c.detachAndCloseDrainingTransport(dt)
 	}
 	c.drainingTransports = nil
+}
+
+// SetCongestionControl replaces the congestion controller.
+// Custom BBR implements CongestionControlEx and is notified in batches.
+func (c *Conn) SetCongestionControl(cc congestion.CongestionControl) {
+	type setter interface {
+		SetCongestionControl(congestion.CongestionControl)
+	}
+	c.sentPacketHandler.(setter).SetCongestionControl(cc)
+}
+
+// SetRemoteAddr replaces the peer address used for outgoing packets.
+func (c *Conn) SetRemoteAddr(addr net.Addr) {
+	if c == nil || c.conn == nil || addr == nil {
+		return
+	}
+	c.conn.ChangeRemoteAddr(addr, packetInfo{})
+}
+
+// Config returns the connection configuration.
+func (c *Conn) Config() *Config {
+	if c == nil {
+		return nil
+	}
+	return c.config
+}
+
+// UnansweredAckElicitingDuration reports how long the connection has been
+// waiting for a peer packet since it sent the first ack-eliciting packet
+// after idle. It returns 0 when no such packet is outstanding.
+func (c *Conn) UnansweredAckElicitingDuration() time.Duration {
+	if c == nil {
+		return 0
+	}
+	since := monotime.Time(c.unansweredAckElicitingSince.Load())
+	if since.IsZero() {
+		return 0
+	}
+	d := monotime.Since(since)
+	if d < 0 {
+		return 0
+	}
+	return d
 }

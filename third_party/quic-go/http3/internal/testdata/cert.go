@@ -1,8 +1,8 @@
 package testdata
 
 import (
-	"crypto/x509"
 	"github.com/metacubex/tls"
+	"crypto/x509"
 	"os"
 	"path"
 	"runtime"

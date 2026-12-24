@@ -5,16 +5,16 @@ import (
 	"crypto/rand"
 	"fmt"
 	"io"
+	"slices"
 	"testing"
 	"time"
 
-	"golang.org/x/exp/slices"
-
+	"github.com/metacubex/quic-go/internal/israce"
 	"github.com/metacubex/quic-go/internal/protocol"
 	"github.com/metacubex/quic-go/internal/qerr"
 	"github.com/metacubex/quic-go/quicvarint"
 
-	"github.com/metacubex/quic-go/testutils/ossfuzzseeds"
+	ossfuzzseeds "github.com/quic-go/go-ossfuzz-seeds"
 
 	"github.com/stretchr/testify/require"
 )
@@ -22,7 +22,7 @@ import (
 func TestFrameTypeParsingReturnsNilWhenNothingToRead(t *testing.T) {
 	parser := NewFrameParser(true, true, true)
 	frameType, l, err := parser.ParseType(nil, protocol.Encryption1RTT)
-	require.Equal(t, io.EOF, err)
+	require.ErrorIs(t, err, io.EOF)
 	require.Zero(t, frameType)
 	require.Zero(t, l)
 }
@@ -57,14 +57,14 @@ func TestFrameParsingHandlesPaddingAtEnd(t *testing.T) {
 	b := []byte{0, 0, 0}
 
 	_, l, err := parser.ParseType(b, protocol.Encryption1RTT)
-	require.Equal(t, io.EOF, err)
+	require.ErrorIs(t, err, io.EOF)
 	require.Equal(t, 3, l)
 }
 
 func TestFrameParsingParsesSingleFrame(t *testing.T) {
 	parser := NewFrameParser(true, true, true)
 	var b []byte
-	for i := 0; i < 10; i++ {
+	for range 10 {
 		var err error
 		b, err = (&PingFrame{}).Append(b, protocol.Version1)
 		require.NoError(t, err)
@@ -188,7 +188,7 @@ func TestParseStreamFrameWrapsError(t *testing.T) {
 	require.ErrorAs(t, err, &transportErr)
 	require.Equal(t, qerr.FrameEncodingError, transportErr.ErrorCode)
 	require.Equal(t, uint64(frameType), transportErr.FrameType)
-	require.Contains(t, transportErr.Error(), "EOF")
+	require.ErrorContains(t, transportErr, "EOF")
 }
 
 func TestParseStreamFrameSuccess(t *testing.T) {
@@ -490,7 +490,6 @@ func TestFrameAllowedAtEncLevel(t *testing.T) {
 					require.NoError(t, err)
 					require.Equal(t, tc.frameType, frameType)
 				} else {
-					require.Error(t, err)
 					var transportErr *qerr.TransportError
 					require.ErrorAs(t, err, &transportErr)
 					require.Equal(t, qerr.FrameEncodingError, transportErr.ErrorCode)
@@ -576,7 +575,6 @@ func TestFrameParserInvalidFrameType(t *testing.T) {
 
 	require.Equal(t, 2, l)
 
-	require.Error(t, err)
 	var transportErr *qerr.TransportError
 	require.ErrorAs(t, err, &transportErr)
 	require.Equal(t, qerr.FrameEncodingError, transportErr.ErrorCode)
@@ -597,7 +595,6 @@ func TestFrameParsingErrorsOnInvalidFrames(t *testing.T) {
 	require.Equal(t, 1, l)
 
 	_, _, err = parser.ParseLessCommonFrame(frameType, b[1:len(b)-2], protocol.Version1)
-	require.Error(t, err)
 	var transportErr *qerr.TransportError
 	require.ErrorAs(t, err, &transportErr)
 	require.Equal(t, qerr.FrameEncodingError, transportErr.ErrorCode)
@@ -732,13 +729,13 @@ func parseFrames(tb testing.TB, parser *FrameParser, data []byte, frames ...Fram
 }
 
 func TestFrameParserAllocs(t *testing.T) {
-	if raceEnabled {
+	if israce.Enabled {
 		t.Skip("the race detector allocates")
 	}
 
 	t.Run("STREAM", func(t *testing.T) {
 		var frames []Frame
-		for i := 0; i < 10; i++ {
+		for i := range 10 {
 			frames = append(frames, &StreamFrame{
 				StreamID:       protocol.StreamID(1337 + i),
 				Offset:         protocol.ByteCount(1e7 + i),
@@ -751,7 +748,7 @@ func TestFrameParserAllocs(t *testing.T) {
 
 	t.Run("ACK", func(t *testing.T) {
 		var frames []Frame
-		for i := 0; i < 10; i++ {
+		for i := range 10 {
 			frames = append(frames, &AckFrame{
 				AckRanges: []AckRange{
 					{Smallest: protocol.PacketNumber(5000 + i), Largest: protocol.PacketNumber(5200 + i)},
@@ -791,7 +788,7 @@ func BenchmarkParseOtherFrames(b *testing.B) {
 
 func BenchmarkParseAckFrame(b *testing.B) {
 	var frames []Frame
-	for i := 0; i < 10; i++ {
+	for i := range 10 {
 		frames = append(frames, &AckFrame{
 			AckRanges: []AckRange{
 				{Smallest: protocol.PacketNumber(5000 + i), Largest: protocol.PacketNumber(5200 + i)},
@@ -808,7 +805,7 @@ func BenchmarkParseAckFrame(b *testing.B) {
 
 func BenchmarkParseStreamFrame(b *testing.B) {
 	var frames []Frame
-	for i := 0; i < 10; i++ {
+	for i := range 10 {
 		data := make([]byte, 200+i)
 		rand.Read(data)
 		frames = append(frames, &StreamFrame{
@@ -823,7 +820,7 @@ func BenchmarkParseStreamFrame(b *testing.B) {
 
 func BenchmarkParseDatagramFrame(b *testing.B) {
 	var frames []Frame
-	for i := 0; i < 10; i++ {
+	for i := range 10 {
 		data := make([]byte, 200+i)
 		rand.Read(data)
 		frames = append(frames, &DatagramFrame{
@@ -841,7 +838,7 @@ func benchmarkFrames(b *testing.B, frames ...Frame) {
 	parser := NewFrameParser(true, true, true)
 	parser.SetAckDelayExponent(3)
 
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		parseFrames(b, parser, buf, frames...)
 	}
 }

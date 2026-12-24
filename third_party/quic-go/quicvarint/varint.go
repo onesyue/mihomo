@@ -29,6 +29,7 @@ func (e *varintLengthError) Error() string {
 }
 
 // Read reads a number in the QUIC varint format from r.
+// If an error is returned, the returned number is invalid.
 func Read(r io.ByteReader) (uint64, error) {
 	firstByte, err := r.ReadByte()
 	if err != nil {
@@ -149,10 +150,10 @@ func AppendWithLen(b []byte, i uint64, length int) []byte {
 	case 8:
 		b = append(b, 0b11000000)
 	}
-	for j := 0; j < length-l-1; j++ {
+	for range length - l - 1 {
 		b = append(b, 0)
 	}
-	for j := 0; j < l; j++ {
+	for j := range l {
 		b = append(b, uint8(i>>(8*(l-1-j))))
 	}
 	return b

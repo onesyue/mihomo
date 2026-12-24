@@ -2,16 +2,15 @@ package quic
 
 import (
 	"fmt"
-	mrand "github.com/metacubex/randv2"
-	"golang.org/x/exp/slices"
+	mrand "math/rand/v2"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/metacubex/quic-go/internal/protocol"
 	"github.com/metacubex/quic-go/internal/qerr"
-	"github.com/metacubex/quic-go/internal/utils"
 	"github.com/metacubex/quic-go/internal/wire"
 
 	"github.com/stretchr/testify/require"
@@ -98,7 +97,7 @@ func TestCryptoStreamWrite(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, str.HasData())
 
-	for i := protocol.ByteCount(0); i < expectedCryptoFrameLen(0); i++ {
+	for i := range expectedCryptoFrameLen(0) {
 		require.Nil(t, str.PopCryptoFrame(i))
 	}
 
@@ -215,7 +214,7 @@ func randomDomainName(length int) string {
 func TestInitialCryptoStreamClientRandomizedSizes(t *testing.T) {
 	skipIfDisableScramblingEnvSet(t)
 
-	for i := 0; i < 100; i++ {
+	for i := range 100 {
 		t.Run(fmt.Sprintf("run %d", i), func(t *testing.T) {
 			var serverName string
 			if mrand.Int()%4 > 0 {
@@ -243,7 +242,7 @@ func testInitialCryptoStreamClientRandomizedSizes(t *testing.T, clientHello []by
 
 	b := slices.Clone(clientHello)
 	for len(b) > 0 {
-		n := utils.Min(len(b), mrand.IntN(2*len(b)))
+		n := min(len(b), mrand.IntN(2*len(b)))
 		_, err := str.Write(b[:n])
 		require.NoError(t, err)
 		b = b[n:]
