@@ -164,9 +164,9 @@ require (
 	google.golang.org/protobuf v1.36.12 // indirect
 )
 
-replace github.com/metacubex/sing-tun => github.com/onesyue/sing-tun v0.4.23-yue.9
+replace github.com/metacubex/sing-tun => ../third_party/sing-tun
 
-replace github.com/metacubex/gvisor => github.com/onesyue/gvisor v0.0.0-20260910093417-fbc2bdba72a8
+replace github.com/metacubex/gvisor => github.com/onesyue/gvisor v0.0.0-20261026104803-b7f6373540e3
 
 replace github.com/metacubex/restls-client-go => github.com/onesyue/restls-client-go v0.1.10-yueto.2
 

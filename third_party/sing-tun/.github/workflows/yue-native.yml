@@ -1,0 +1,33 @@
+name: Yue native TUN
+
+on:
+  push:
+    branches: ['master', 'yuelink/**']
+    tags: ['v*-yue.*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2025]
+    runs-on: ${{ matrix.os }}
+    env:
+      SING_TUN_TEST_ADAPTER: '1'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
+        with:
+          go-version: '1.26.8'
+      - name: Enable unprivileged loopback ICMP on Linux
+        if: runner.os == 'Linux'
+        run: sudo sysctl -w 'net.ipv4.ping_group_range=0 2147483647'
+      - run: go test -race -tags with_gvisor ./...
+      - run: go test -race ./...
+      - run: go build -tags with_gvisor .
+      - run: go build .
