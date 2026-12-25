@@ -138,3 +138,48 @@ func TestManagerConcurrentParkWakeRaceAndZeroValueSafety(t *testing.T) {
 		return mgr.parked.Load() && upNow == 0 && downNow == 0
 	}, time.Second, 5*time.Millisecond, "manager must decay speed to 0 and re-park cleanly after concurrent bursts")
 }
+
+func TestManagerConcurrentMemoryAndSnapshotRace(t *testing.T) {
+	mgr := newManager(10 * time.Millisecond)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		mgr.handle()
+	}()
+	defer func() {
+		mgr.stop()
+		<-done
+	}()
+
+	const workers = 8
+	const iterations = 64
+	var wg sync.WaitGroup
+	for w := range workers {
+		wg.Add(2)
+		go func(id int) {
+			defer wg.Done()
+			for range iterations {
+				_ = mgr.Memory()
+				if id%2 == 0 {
+					mgr.PushUploaded(64)
+				}
+			}
+		}(w)
+		go func(id int) {
+			defer wg.Done()
+			for range iterations {
+				snap := mgr.Snapshot()
+				require.NotNil(t, snap)
+				if id%2 == 1 {
+					mgr.PushDownloaded(128)
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+
+	rss := mgr.Memory()
+	snap := mgr.Snapshot()
+	require.NotNil(t, snap)
+	require.Equal(t, rss, mgr.memory.Load())
+}
