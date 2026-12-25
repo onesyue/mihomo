@@ -61,9 +61,10 @@ const (
 	defaultHY2ConnectionReceiveWindow uint64 = 32 << 20
 
 	// Default initial BBR CWND in 1350 B QUIC datagrams when option.CWND is unset:
-	// 64 packets (86.4 KB, 2x first-RTT burst) on Desktop/Android and 48 on iOS.
-	defaultHY2InitialCWNDPackets    = 64
-	iosDefaultHY2InitialCWNDPackets = 48
+	// 32 packets (43.2 KB, aligned with userland UDP_SEGMENT GSO burst pacing
+	// without sch_fq) across Desktop, Android, and iOS.
+	defaultHY2InitialCWNDPackets    = 32
+	iosDefaultHY2InitialCWNDPackets = 32
 
 	hy2PreWarmTimeout = 4 * time.Second
 )

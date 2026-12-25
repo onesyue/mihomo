@@ -858,13 +858,15 @@ func TestHY2DesktopAndroidReceiveWindowsAndInitialCWND(t *testing.T) {
 		require.Equal(t, uint64(8<<20), smallCfg.InitialConnectionReceiveWindow)
 		require.Equal(t, uint64(8<<20), smallCfg.MaxConnectionReceiveWindow)
 
-		require.Equal(t, 64, normalizeHY2InitialCWND(goos, 0))
-		require.Equal(t, 64, normalizeHY2InitialCWND(goos, -1))
+		require.Equal(t, 32, defaultHY2InitialCWNDPackets)
+		require.Equal(t, 32, normalizeHY2InitialCWND(goos, 0))
+		require.Equal(t, 32, normalizeHY2InitialCWND(goos, -1))
 		require.Equal(t, 96, normalizeHY2InitialCWND(goos, 96))
 	}
 
-	require.Equal(t, 48, normalizeHY2InitialCWND("ios", 0))
-	require.Equal(t, 48, normalizeHY2InitialCWND("ios", -4))
+	require.Equal(t, 32, iosDefaultHY2InitialCWNDPackets)
+	require.Equal(t, 32, normalizeHY2InitialCWND("ios", 0))
+	require.Equal(t, 32, normalizeHY2InitialCWND("ios", -4))
 	require.Equal(t, 40, normalizeHY2InitialCWND("ios", 40))
 
 	if runtime.GOOS != "ios" {
