@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"reflect"
 	"time"
 
 	"github.com/metacubex/mihomo/common/utils"
@@ -230,18 +231,56 @@ func ResolveECH(ctx context.Context, host string) ([]byte, error) {
 	return ResolveECHWithResolver(ctx, host, DefaultResolver)
 }
 
-func ClearCache() {
-	if DefaultResolver != nil {
-		go DefaultResolver.ClearCache()
+func sameResolver(a, b Resolver) bool {
+	if a == nil || b == nil {
+		return a == b
 	}
-	go SystemResolver.ClearCache() // SystemResolver unneeded check nil
+	ta := reflect.TypeOf(a)
+	if ta != reflect.TypeOf(b) {
+		return false
+	}
+	if ta.Comparable() {
+		return a == b
+	}
+	return reflect.DeepEqual(a, b)
+}
+
+// UniqueActiveResolvers returns the deduplicated non-nil active resolvers in
+// canonical order: DefaultResolver, ProxyServerHostResolver,
+// DirectHostResolver, and SystemResolver.
+func UniqueActiveResolvers() []Resolver {
+	candidates := [4]Resolver{
+		DefaultResolver,
+		ProxyServerHostResolver,
+		DirectHostResolver,
+		SystemResolver,
+	}
+	unique := make([]Resolver, 0, len(candidates))
+outer:
+	for _, r := range candidates {
+		if r == nil {
+			continue
+		}
+		for _, prev := range unique {
+			if sameResolver(prev, r) {
+				continue outer
+			}
+		}
+		unique = append(unique, r)
+	}
+	return unique
+}
+
+func ClearCache() {
+	for _, r := range UniqueActiveResolvers() {
+		r.ClearCache()
+	}
 }
 
 func ResetConnection() {
-	if DefaultResolver != nil {
-		go DefaultResolver.ResetConnection()
+	for _, r := range UniqueActiveResolvers() {
+		go r.ResetConnection()
 	}
-	go SystemResolver.ResetConnection() // SystemResolver unneeded check nil
 }
 
 // ProxyHostCacheEvictor evicts cached TypeA/TypeAAAA answers for a single

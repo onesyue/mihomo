@@ -343,9 +343,16 @@ func (v *Vless) streamTLSConn(ctx context.Context, conn net.Conn, isH2 bool) (ne
 			tlsOpts.Host = v.option.ServerName
 		}
 
-		return observeTLSHandshake(conn, func() (net.Conn, error) {
+		tlsConn, err := observeTLSHandshake(conn, func() (net.Conn, error) {
 			return vmess.StreamTLSConn(ctx, conn, &tlsOpts)
 		})
+		if err != nil {
+			if v.SupportsSafeDialRetry() {
+				err = dialattempt.BeforeApplicationData(err)
+			}
+			return nil, err
+		}
+		return tlsConn, nil
 	}
 
 	return conn, nil
@@ -362,9 +369,10 @@ func (v *Vless) dialContext(ctx context.Context) (c net.Conn, err error) {
 	return v.dialer.DialContext(ctx, "tcp", v.addr)
 }
 
-// SupportsSafeDialRetry excludes transport wrappers and fast-open paths. The
-// only marked error below is the native TCP connect failing before TLS/Reality
-// or VLESS framing starts; later handshake/first-write failures stay unmarked.
+// SupportsSafeDialRetry excludes transport wrappers and fast-open paths. Native
+// TCP connect errors and pre-application-data TLS/REALITY handshake failures
+// before any VLESS framing starts carry BeforeApplicationData proof; later
+// post-TLS framing/first-write failures stay unmarked.
 func (v *Vless) SupportsSafeDialRetry() bool {
 	return (v.option.Network == "" || v.option.Network == "tcp") && !v.option.TFO && !v.option.MPTCP && v.option.DialerProxy == "" && v.option.DialerForAPI == nil
 }
@@ -392,7 +400,7 @@ func (v *Vless) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.Conn
 
 	c, err = v.StreamConnContext(ctx, c, metadata)
 	if err != nil {
-		return nil, fmt.Errorf("%s connect error: %s", v.addr, err.Error())
+		return nil, fmt.Errorf("%s connect error: %w", v.addr, err)
 	}
 	return NewConn(c, v), err
 }
@@ -413,7 +421,7 @@ func (v *Vless) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (
 
 	c, err = v.StreamConnContext(ctx, c, metadata)
 	if err != nil {
-		return nil, fmt.Errorf("%s connect error: %s", v.addr, err.Error())
+		return nil, fmt.Errorf("%s connect error: %w", v.addr, err)
 	}
 
 	if v.option.XUDP {

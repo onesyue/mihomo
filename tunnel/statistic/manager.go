@@ -2,6 +2,7 @@ package statistic
 
 import (
 	"os"
+	"sync"
 	stdatomic "sync/atomic"
 	"time"
 
@@ -38,8 +39,22 @@ func GroupFastFailovers() uint64 {
 	return groupFastFailovers.Load()
 }
 
+const (
+	defaultStatisticTickInterval = time.Second
+	idleParkConsecutiveTicks     = 2
+)
+
 func init() {
-	DefaultManager = &Manager{
+	DefaultManager = newManager(defaultStatisticTickInterval)
+
+	go DefaultManager.handle()
+}
+
+func newManager(tickInterval time.Duration) *Manager {
+	if tickInterval <= 0 {
+		tickInterval = defaultStatisticTickInterval
+	}
+	return &Manager{
 		uploadTemp:    atomic.NewInt64(0),
 		downloadTemp:  atomic.NewInt64(0),
 		uploadBlip:    atomic.NewInt64(0),
@@ -47,9 +62,10 @@ func init() {
 		uploadTotal:   atomic.NewInt64(0),
 		downloadTotal: atomic.NewInt64(0),
 		pid:           int32(os.Getpid()),
+		wakeCh:        make(chan struct{}, 1),
+		stopCh:        make(chan struct{}),
+		tickInterval:  tickInterval,
 	}
-
-	go DefaultManager.handle()
 }
 
 type Manager struct {
@@ -62,6 +78,13 @@ type Manager struct {
 	downloadTotal atomic.Int64
 	pid           int32
 	memory        uint64
+
+	wakeCh       chan struct{}
+	stopCh       chan struct{}
+	stopOnce     sync.Once
+	tickInterval time.Duration
+	parked       stdatomic.Bool
+	ticks        stdatomic.Uint64
 }
 
 func (m *Manager) Join(c Tracker) {
@@ -85,14 +108,45 @@ func (m *Manager) Range(f func(c Tracker) bool) {
 	})
 }
 
+func (m *Manager) wake() {
+	if !m.parked.Load() {
+		return
+	}
+	if m.parked.CompareAndSwap(true, false) {
+		if ch := m.wakeCh; ch != nil {
+			select {
+			case ch <- struct{}{}:
+			default:
+			}
+		}
+	}
+}
+
+func (m *Manager) stop() {
+	if m.stopCh == nil {
+		return
+	}
+	m.stopOnce.Do(func() {
+		close(m.stopCh)
+	})
+}
+
 func (m *Manager) PushUploaded(size int64) {
+	if size <= 0 {
+		return
+	}
 	m.uploadTemp.Add(size)
 	m.uploadTotal.Add(size)
+	m.wake()
 }
 
 func (m *Manager) PushDownloaded(size int64) {
+	if size <= 0 {
+		return
+	}
 	m.downloadTemp.Add(size)
 	m.downloadTotal.Add(size)
+	m.wake()
 }
 
 func (m *Manager) Now() (up int64, down int64) {
@@ -142,11 +196,62 @@ func (m *Manager) ResetStatistic() {
 }
 
 func (m *Manager) handle() {
-	ticker := time.NewTicker(time.Second)
+	interval := m.tickInterval
+	if interval <= 0 {
+		interval = defaultStatisticTickInterval
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
 
-	for range ticker.C {
-		m.uploadBlip.Store(m.uploadTemp.Swap(0))
-		m.downloadBlip.Store(m.downloadTemp.Swap(0))
+	idleTicks := 0
+	for {
+		select {
+		case <-m.stopCh:
+			return
+		case <-ticker.C:
+			wasBlipZero := m.uploadBlip.Load() == 0 && m.downloadBlip.Load() == 0
+			up := m.uploadTemp.Swap(0)
+			down := m.downloadTemp.Swap(0)
+			m.uploadBlip.Store(up)
+			m.downloadBlip.Store(down)
+			m.ticks.Add(1)
+
+			if up == 0 && down == 0 && wasBlipZero && m.wakeCh != nil {
+				idleTicks++
+			} else {
+				idleTicks = 0
+			}
+			if idleTicks < idleParkConsecutiveTicks {
+				continue
+			}
+
+			m.parked.Store(true)
+			if m.uploadTemp.Load() != 0 || m.downloadTemp.Load() != 0 {
+				if !m.parked.CompareAndSwap(true, false) {
+					select {
+					case <-m.wakeCh:
+					case <-m.stopCh:
+						return
+					}
+				}
+				idleTicks = 0
+				continue
+			}
+
+			ticker.Stop()
+			select {
+			case <-ticker.C:
+			default:
+			}
+
+			select {
+			case <-m.stopCh:
+				return
+			case <-m.wakeCh:
+				idleTicks = 0
+				ticker.Reset(interval)
+			}
+		}
 	}
 }
 

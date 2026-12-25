@@ -40,11 +40,19 @@ func (f *Fallback) dialHooks() groupDialHooks {
 		testURL:        f.testUrl,
 		breaker:        &f.breaker,
 		resetSelection: f.resetIncumbent,
+		probeQuarantined: func(candidate C.Proxy) {
+			f.probeQuarantinedCandidate(candidate, f.testUrl, f.expectedStatus, f.resetIncumbent)
+		},
 		onGroupFailed: func(tp C.AdapterType, err error) {
 			f.onDialFailed(tp, err, f.healthCheck)
 		},
 		onGroupSucceeded: f.onDialSuccess,
 	}
+}
+
+func (f *Fallback) RetireAdvisory() {
+	f.automaticSelection.RetireAdvisory()
+	f.cancelQuarantineProbes()
 }
 
 func (f *Fallback) hasLiveManualSelection(proxies []C.Proxy) bool {
@@ -130,14 +138,13 @@ func (f *Fallback) DialContext(ctx context.Context, metadata *C.Metadata) (C.Con
 		}
 
 		if N.NeedHandshake(c) {
+			hooks := f.dialHooks()
 			c = callback.NewHandshakeCallBackConn(c, func(err error) {
 				if err == nil || isHY2RemoteTargetError(err) {
 					f.breaker.recordSuccess(proxy)
 					f.onDialSuccess()
 				} else {
-					if f.breaker.recordFailure(proxy, nil, err, time.Now()) {
-						f.resetIncumbent()
-					}
+					hooks.onCandidateFailure(proxy, nil, err)
 					f.onDialFailed(proxyAdapterType(proxy), err, f.healthCheck)
 				}
 			})

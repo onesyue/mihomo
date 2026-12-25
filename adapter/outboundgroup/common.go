@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -22,11 +23,14 @@ const (
 	hedgeDefaultDelay  = 1500 * time.Millisecond
 	hedgeRTTMultiplier = 4
 
-	softBreakerSingleFailPenaltyMS uint32 = 600
-	softBreakerPenaltyTTL                 = 8 * time.Second
-	softBreakerQuarantineThreshold        = 2
-	softBreakerQuarantineTTL              = 20 * time.Second
-	softBreakerFailureWindow              = 30 * time.Second
+	softBreakerSingleFailPenaltyMS     uint32 = 600
+	softBreakerPenaltyTTL                     = 8 * time.Second
+	softBreakerQuarantineThreshold            = 2
+	softBreakerQuarantineTTL                  = 20 * time.Second
+	softBreakerQuarantineBackoffFactor        = 3
+	softBreakerMaxQuarantineTTL               = 180 * time.Second
+	softBreakerFailureWindow                  = 30 * time.Second
+	maxQuarantineSingleProbeTimeout           = 5 * time.Second
 
 	udpFastFailoverMaxPrimaryWait = 2500 * time.Millisecond
 	udpFastFailoverMinSplitBudget = 800 * time.Millisecond
@@ -141,8 +145,64 @@ func isNonProxyAdapterType(adapterType C.AdapterType) bool {
 		adapterType == C.RejectDrop
 }
 
+var cProxyReflectType = reflect.TypeFor[C.Proxy]()
+
+func hasNilEmbeddedCProxy(proxy C.Proxy) bool {
+	if proxy == nil {
+		return true
+	}
+	return valueHasNilEmbeddedCProxy(reflect.ValueOf(proxy))
+}
+
+func valueHasNilEmbeddedCProxy(v reflect.Value) bool {
+	for v.Kind() == reflect.Pointer {
+		if v.IsNil() {
+			return true
+		}
+		v = v.Elem()
+	}
+	if v.Kind() != reflect.Struct {
+		return false
+	}
+	t := v.Type()
+	for i := range t.NumField() {
+		sf := t.Field(i)
+		if !sf.Anonymous {
+			continue
+		}
+		fv := v.Field(i)
+		if sf.Type == cProxyReflectType {
+			if fv.IsNil() {
+				return true
+			}
+			continue
+		}
+		if sf.Type.Implements(cProxyReflectType) {
+			if (fv.Kind() == reflect.Interface || fv.Kind() == reflect.Pointer) && fv.IsNil() {
+				return true
+			}
+			if valueHasNilEmbeddedCProxy(fv) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func quarantineTTLForStrikes(strikes int) time.Duration {
+	switch {
+	case strikes <= 1:
+		return softBreakerQuarantineTTL
+	case strikes == 2:
+		return softBreakerQuarantineTTL * softBreakerQuarantineBackoffFactor
+	default:
+		return softBreakerMaxQuarantineTTL
+	}
+}
+
 type breakerEntry struct {
 	consecutiveFailures int
+	quarantineStrikes   int
 	lastFailAt          time.Time
 	penaltyUntil        time.Time
 	quarantineUntil     time.Time
@@ -152,6 +212,7 @@ type passiveCircuitBreaker struct {
 	mu             sync.RWMutex
 	entries        map[string]breakerEntry
 	inFlightHedges sync.Map // map[string]*atomic.Bool keyed by primary proxy name
+	inFlightProbes sync.Map // map[string]*atomic.Bool keyed by quarantined proxy name
 }
 
 func (b *passiveCircuitBreaker) tryAcquireHedge(primary C.Proxy) bool {
@@ -179,6 +240,31 @@ func (b *passiveCircuitBreaker) releaseHedge(primary C.Proxy) {
 	}
 }
 
+func (b *passiveCircuitBreaker) tryAcquireProbe(candidate C.Proxy) bool {
+	if b == nil || candidate == nil {
+		return false
+	}
+	name := candidate.Name()
+	if name == "" {
+		return false
+	}
+	val, _ := b.inFlightProbes.LoadOrStore(name, &atomic.Bool{})
+	return val.(*atomic.Bool).CompareAndSwap(false, true)
+}
+
+func (b *passiveCircuitBreaker) releaseProbe(candidate C.Proxy) {
+	if b == nil || candidate == nil {
+		return
+	}
+	name := candidate.Name()
+	if name == "" {
+		return
+	}
+	if val, ok := b.inFlightProbes.Load(name); ok {
+		val.(*atomic.Bool).Store(false)
+	}
+}
+
 func (b *passiveCircuitBreaker) recordSuccess(proxy C.Proxy) {
 	if b == nil || proxy == nil {
 		return
@@ -201,39 +287,39 @@ func (b *passiveCircuitBreaker) recordSuccessByName(name string) {
 	b.mu.Unlock()
 }
 
-func (b *passiveCircuitBreaker) recordFailure(proxy C.Proxy, callerCtx context.Context, err error, now time.Time) bool {
-	if b == nil || proxy == nil || err == nil {
-		return false
-	}
-	if errors.Is(err, C.ErrNotSupport) || errors.Is(err, errRecoveryInterrupted) {
-		return false
-	}
-	if isNonProxyAdapterType(proxyAdapterType(proxy)) {
-		return false
-	}
-	if isLocalAbortError(callerCtx, err) {
-		return false
-	}
-
+func (b *passiveCircuitBreaker) advanceFailureLocked(proxy C.Proxy, testURL string, now time.Time) (recorded bool, enteredQuarantine bool) {
 	name := proxy.Name()
-	b.mu.Lock()
-	defer b.mu.Unlock()
 	if b.entries == nil {
 		b.entries = make(map[string]breakerEntry)
 	}
-	e := b.entries[name]
-	if !e.lastFailAt.IsZero() &&
+	e, exists := b.entries[name]
+	if exists && hasProbeSuccessAfter(proxy, testURL, e.lastFailAt) {
+		e = breakerEntry{}
+	}
+	wasQuarantined := now.Before(e.quarantineUntil)
+	if e.quarantineStrikes == 0 &&
+		!e.lastFailAt.IsZero() &&
 		now.Sub(e.lastFailAt) > softBreakerFailureWindow &&
 		!now.Before(e.penaltyUntil) &&
-		!now.Before(e.quarantineUntil) {
+		!wasQuarantined {
 		e.consecutiveFailures = 0
 	}
 	e.consecutiveFailures++
 	e.lastFailAt = now
-	if e.consecutiveFailures >= softBreakerQuarantineThreshold {
-		until := now.Add(softBreakerQuarantineTTL)
-		e.quarantineUntil = until
-		e.penaltyUntil = until
+	if e.consecutiveFailures >= softBreakerQuarantineThreshold || e.quarantineStrikes > 0 {
+		if !wasQuarantined {
+			if e.quarantineStrikes < 3 {
+				e.quarantineStrikes++
+			}
+			enteredQuarantine = true
+		}
+		until := now.Add(quarantineTTLForStrikes(e.quarantineStrikes))
+		if until.After(e.quarantineUntil) {
+			e.quarantineUntil = until
+		}
+		if until.After(e.penaltyUntil) {
+			e.penaltyUntil = until
+		}
 	} else {
 		until := now.Add(softBreakerPenaltyTTL)
 		if until.After(e.penaltyUntil) {
@@ -241,29 +327,45 @@ func (b *passiveCircuitBreaker) recordFailure(proxy C.Proxy, callerCtx context.C
 		}
 	}
 	b.entries[name] = e
-	return true
+	return true, enteredQuarantine
+}
+
+func (b *passiveCircuitBreaker) recordFailureTransition(proxy C.Proxy, callerCtx context.Context, err error, testURL string, now time.Time) (recorded bool, enteredQuarantine bool) {
+	if b == nil || proxy == nil || err == nil {
+		return false, false
+	}
+	if errors.Is(err, C.ErrNotSupport) || errors.Is(err, errRecoveryInterrupted) {
+		return false, false
+	}
+	if isNonProxyAdapterType(proxyAdapterType(proxy)) {
+		return false, false
+	}
+	if isLocalAbortError(callerCtx, err) {
+		return false, false
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.advanceFailureLocked(proxy, testURL, now)
+}
+
+func (b *passiveCircuitBreaker) recordFailure(proxy C.Proxy, callerCtx context.Context, err error, now time.Time) bool {
+	recorded, _ := b.recordFailureTransition(proxy, callerCtx, err, "", now)
+	return recorded
+}
+
+func (b *passiveCircuitBreaker) recordHedgeStallTransition(proxy C.Proxy, testURL string, now time.Time) (recorded bool, enteredQuarantine bool) {
+	if b == nil || proxy == nil || isNonProxyAdapterType(proxyAdapterType(proxy)) {
+		return false, false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.advanceFailureLocked(proxy, testURL, now)
 }
 
 func (b *passiveCircuitBreaker) recordHedgeStall(proxy C.Proxy, now time.Time) bool {
-	if b == nil || proxy == nil || isNonProxyAdapterType(proxyAdapterType(proxy)) {
-		return false
-	}
-	name := proxy.Name()
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.entries == nil {
-		b.entries = make(map[string]breakerEntry)
-	}
-	e := b.entries[name]
-	until := now.Add(softBreakerPenaltyTTL)
-	if until.After(e.penaltyUntil) {
-		e.penaltyUntil = until
-	}
-	if e.lastFailAt.IsZero() {
-		e.lastFailAt = now
-	}
-	b.entries[name] = e
-	return true
+	recorded, _ := b.recordHedgeStallTransition(proxy, "", now)
+	return recorded
 }
 
 func hasProbeSuccessAfter(proxy C.Proxy, testURL string, since time.Time) bool {
@@ -295,11 +397,11 @@ func (b *passiveCircuitBreaker) stateFor(proxy C.Proxy, testURL string, now time
 	}
 	penalized = now.Before(e.penaltyUntil)
 	quarantined = now.Before(e.quarantineUntil)
-	if !penalized && !quarantined {
-		return false, false
-	}
 	if hasProbeSuccessAfter(proxy, testURL, e.lastFailAt) {
 		b.recordSuccessByName(name)
+		return false, false
+	}
+	if !penalized && !quarantined {
 		return false, false
 	}
 	return penalized, quarantined
@@ -325,8 +427,39 @@ type groupDialHooks struct {
 	testURL          string
 	breaker          *passiveCircuitBreaker
 	resetSelection   func()
+	probeQuarantined func(C.Proxy)
 	onGroupFailed    func(C.AdapterType, error)
 	onGroupSucceeded func()
+}
+
+func (h groupDialHooks) onCandidateFailure(proxy C.Proxy, callerCtx context.Context, err error) {
+	recorded, enteredQuarantine := h.breaker.recordFailureTransition(proxy, callerCtx, err, h.testURL, time.Now())
+	if recorded && h.resetSelection != nil {
+		h.resetSelection()
+	}
+	if enteredQuarantine && h.probeQuarantined != nil {
+		h.probeQuarantined(proxy)
+	}
+}
+
+func (h groupDialHooks) onCandidateHedgeStall(proxy C.Proxy) {
+	recorded, enteredQuarantine := h.breaker.recordHedgeStallTransition(proxy, h.testURL, time.Now())
+	if recorded && h.resetSelection != nil {
+		h.resetSelection()
+	}
+	if enteredQuarantine && h.probeQuarantined != nil {
+		h.probeQuarantined(proxy)
+	}
+}
+
+func shouldFastFailoverBeforeHedge(callerCtx context.Context, primary C.Proxy, err error) bool {
+	if err == nil || (callerCtx != nil && callerCtx.Err() != nil) || isLocalAbortError(callerCtx, err) {
+		return false
+	}
+	if dialattempt.ProvenBeforeApplicationData(err) {
+		return true
+	}
+	return supportsSafeDialRetry(primary)
 }
 
 func (h groupDialHooks) finalizeConn(c C.Conn, chosen C.Proxy) C.Conn {
@@ -337,9 +470,7 @@ func (h groupDialHooks) finalizeConn(c C.Conn, chosen C.Proxy) C.Conn {
 				h.breaker.recordSuccess(chosen)
 				h.onGroupSucceeded()
 			} else {
-				if h.breaker.recordFailure(chosen, nil, err, time.Now()) && h.resetSelection != nil {
-					h.resetSelection()
-				}
+				h.onCandidateFailure(chosen, nil, err)
 				h.onGroupFailed(proxyAdapterType(chosen), err)
 			}
 		})
@@ -374,9 +505,7 @@ func dialStaggeredHedged(
 	if !canSecondary {
 		c, err := primary.DialContext(ctx, metadata)
 		if err != nil {
-			if hooks.breaker.recordFailure(primary, ctx, err, time.Now()) && hooks.resetSelection != nil {
-				hooks.resetSelection()
-			}
+			hooks.onCandidateFailure(primary, ctx, err)
 			hooks.onGroupFailed(proxyAdapterType(primary), err)
 			return nil, err
 		}
@@ -394,10 +523,8 @@ func dialStaggeredHedged(
 		if c1 != nil {
 			_ = c1.Close()
 		}
-		if hooks.breaker.recordFailure(primary, ctx, err1, time.Now()) && hooks.resetSelection != nil {
-			hooks.resetSelection()
-		}
-		if ctx.Err() != nil || !dialattempt.ProvenBeforeApplicationData(err1) {
+		hooks.onCandidateFailure(primary, ctx, err1)
+		if !shouldFastFailoverBeforeHedge(ctx, primary, err1) {
 			hooks.onGroupFailed(proxyAdapterType(primary), err1)
 			return nil, err1
 		}
@@ -409,9 +536,7 @@ func dialStaggeredHedged(
 		if c2 != nil {
 			_ = c2.Close()
 		}
-		if hooks.breaker.recordFailure(secondary, ctx, err2, time.Now()) && hooks.resetSelection != nil {
-			hooks.resetSelection()
-		}
+		hooks.onCandidateFailure(secondary, ctx, err2)
 		hooks.onGroupFailed(proxyAdapterType(secondary), err2)
 		return nil, err1
 	}
@@ -438,10 +563,8 @@ func dialStaggeredHedged(
 		if r1.conn != nil {
 			_ = r1.conn.Close()
 		}
-		if hooks.breaker.recordFailure(primary, ctx, r1.err, time.Now()) && hooks.resetSelection != nil {
-			hooks.resetSelection()
-		}
-		if ctx.Err() != nil {
+		hooks.onCandidateFailure(primary, ctx, r1.err)
+		if !shouldFastFailoverBeforeHedge(ctx, primary, r1.err) {
 			hooks.onGroupFailed(proxyAdapterType(primary), r1.err)
 			return nil, r1.err
 		}
@@ -454,9 +577,7 @@ func dialStaggeredHedged(
 		if c2 != nil {
 			_ = c2.Close()
 		}
-		if hooks.breaker.recordFailure(secondary, ctx, err2, time.Now()) && hooks.resetSelection != nil {
-			hooks.resetSelection()
-		}
+		hooks.onCandidateFailure(secondary, ctx, err2)
 		hooks.onGroupFailed(proxyAdapterType(secondary), err2)
 		return nil, err2
 
@@ -502,10 +623,8 @@ func dialStaggeredHedged(
 			if r1.conn != nil {
 				_ = r1.conn.Close()
 			}
-			if hooks.breaker.recordFailure(primary, ctx, r1.err, time.Now()) && hooks.resetSelection != nil {
-				hooks.resetSelection()
-			}
-			if ctx.Err() != nil {
+			hooks.onCandidateFailure(primary, ctx, r1.err)
+			if !shouldFastFailoverBeforeHedge(ctx, primary, r1.err) {
 				hooks.onGroupFailed(proxyAdapterType(primary), r1.err)
 				return nil, r1.err
 			}
@@ -517,9 +636,7 @@ func dialStaggeredHedged(
 			if c2 != nil {
 				_ = c2.Close()
 			}
-			if hooks.breaker.recordFailure(secondary, ctx, err2, time.Now()) && hooks.resetSelection != nil {
-				hooks.resetSelection()
-			}
+			hooks.onCandidateFailure(secondary, ctx, err2)
 			hooks.onGroupFailed(proxyAdapterType(secondary), err2)
 			return nil, err2
 		case <-ctx.Done():
@@ -553,9 +670,7 @@ func dialStaggeredHedged(
 		} else {
 			cancel1()
 			cancel2()
-			if hooks.breaker.recordHedgeStall(primary, time.Now()) && hooks.resetSelection != nil {
-				hooks.resetSelection()
-			}
+			hooks.onCandidateHedgeStall(primary)
 			statistic.RecordGroupFastFailover()
 		}
 		go func() {
@@ -570,9 +685,7 @@ func dialStaggeredHedged(
 	if first.conn != nil {
 		_ = first.conn.Close()
 	}
-	if hooks.breaker.recordFailure(first.proxy, ctx, first.err, time.Now()) && hooks.resetSelection != nil {
-		hooks.resetSelection()
-	}
+	hooks.onCandidateFailure(first.proxy, ctx, first.err)
 
 	// First finisher failed; wait for the remaining in-flight candidate.
 	second := <-resCh
@@ -587,9 +700,7 @@ func dialStaggeredHedged(
 	if second.conn != nil {
 		_ = second.conn.Close()
 	}
-	if hooks.breaker.recordFailure(second.proxy, ctx, second.err, time.Now()) && hooks.resetSelection != nil {
-		hooks.resetSelection()
-	}
+	hooks.onCandidateFailure(second.proxy, ctx, second.err)
 	hooks.onGroupFailed(proxyAdapterType(second.proxy), second.err)
 	return nil, first.err
 }
@@ -627,9 +738,7 @@ func listenPacketFastFailover(
 			pc2.AppendToChains(hooks.groupAdapter)
 			return pc2, nil
 		}
-		if hooks.breaker.recordFailure(secondary, ctx, err2, time.Now()) && hooks.resetSelection != nil {
-			hooks.resetSelection()
-		}
+		hooks.onCandidateFailure(secondary, ctx, err2)
 		hooks.onGroupFailed(proxyAdapterType(secondary), err2)
 		return nil, err2
 	}
@@ -657,9 +766,7 @@ func listenPacketFastFailover(
 		pc1.AppendToChains(hooks.groupAdapter)
 		return pc1, nil
 	}
-	if hooks.breaker.recordFailure(primary, ctx, err1, time.Now()) && hooks.resetSelection != nil {
-		hooks.resetSelection()
-	}
+	hooks.onCandidateFailure(primary, ctx, err1)
 	if !hasSecondary || ctx.Err() != nil {
 		hooks.onGroupFailed(proxyAdapterType(primary), err1)
 		return nil, err1
@@ -673,9 +780,7 @@ func listenPacketFastFailover(
 		pc2.AppendToChains(hooks.groupAdapter)
 		return pc2, nil
 	}
-	if hooks.breaker.recordFailure(secondary, ctx, err2, time.Now()) && hooks.resetSelection != nil {
-		hooks.resetSelection()
-	}
+	hooks.onCandidateFailure(secondary, ctx, err2)
 	hooks.onGroupFailed(proxyAdapterType(secondary), err2)
 	return nil, err2
 }

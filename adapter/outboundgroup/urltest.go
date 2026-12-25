@@ -61,11 +61,19 @@ func (u *URLTest) dialHooks() groupDialHooks {
 		testURL:        u.testUrl,
 		breaker:        &u.breaker,
 		resetSelection: u.fastSingle.Reset,
+		probeQuarantined: func(candidate C.Proxy) {
+			u.probeQuarantinedCandidate(candidate, u.testUrl, u.expectedStatus, u.fastSingle.Reset)
+		},
 		onGroupFailed: func(tp C.AdapterType, err error) {
 			u.onDialFailed(tp, err, u.healthCheck)
 		},
 		onGroupSucceeded: u.onDialSuccess,
 	}
+}
+
+func (u *URLTest) RetireAdvisory() {
+	u.automaticSelection.RetireAdvisory()
+	u.cancelQuarantineProbes()
 }
 
 func (u *URLTest) hasLiveManualSelection(proxies []C.Proxy) bool {
@@ -127,14 +135,13 @@ func (u *URLTest) DialContext(ctx context.Context, metadata *C.Metadata) (c C.Co
 		}
 
 		if N.NeedHandshake(c) {
+			hooks := u.dialHooks()
 			c = callback.NewHandshakeCallBackConn(c, func(err error) {
 				if err == nil || isHY2RemoteTargetError(err) {
 					u.breaker.recordSuccess(proxy)
 					u.onDialSuccess()
 				} else {
-					if u.breaker.recordFailure(proxy, nil, err, time.Now()) {
-						u.fastSingle.Reset()
-					}
+					hooks.onCandidateFailure(proxy, nil, err)
 					u.onDialFailed(proxyAdapterType(proxy), err, u.healthCheck)
 				}
 			})

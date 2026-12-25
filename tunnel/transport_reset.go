@@ -68,22 +68,8 @@ func ResetOutboundTransports() {
 // Fake-IP mappings and active tracked TCP connections.
 func ResetOutboundTransportsAndDNS() {
 	ResetOutboundTransports()
-	visited := make([]resolver.Resolver, 0, 4)
-	resetOneResolver := func(r resolver.Resolver) {
-		if r == nil {
-			return
-		}
-		for _, prev := range visited {
-			if reflect.DeepEqual(prev, r) {
-				return
-			}
-		}
-		visited = append(visited, r)
+	for _, r := range resolver.UniqueActiveResolvers() {
 		r.ClearCache()
 		r.ResetConnection()
 	}
-	resetOneResolver(resolver.DefaultResolver)
-	resetOneResolver(resolver.ProxyServerHostResolver)
-	resetOneResolver(resolver.DirectHostResolver)
-	resetOneResolver(resolver.SystemResolver)
 }

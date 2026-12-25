@@ -59,11 +59,23 @@ var hy2DeadPathTimeout = 15 * time.Second
 // UDP local source-port rebinding (and optional remote port-hopping) across all
 // Hysteria2 sessions (strictly < hy2DeadPathTimeout).
 const (
-	hy2ReactiveHopThreshold      = 2500 * time.Millisecond
-	hy2ReactiveHopSRTTMultiplier = 6
-	hy2ReactiveHopCooldown       = 5000 * time.Millisecond
-	hy2RebindSocketTimeout       = 1500 * time.Millisecond
+	hy2ReactiveHopThreshold          = 2500 * time.Millisecond
+	hy2ReactiveHopSRTTMultiplier     = 6
+	hy2ReactiveHopCooldown           = 5000 * time.Millisecond
+	hy2RebindSocketTimeout           = 1500 * time.Millisecond
+	hy2UnconfirmedDeadPathMinTimeout = 5 * time.Second
 )
+
+func hy2UnconfirmedDeadPathBudget(deadTimeout, hopThreshold time.Duration) time.Duration {
+	if deadTimeout <= 0 {
+		return 0
+	}
+	budget := max(hy2UnconfirmedDeadPathMinTimeout, 2*hopThreshold)
+	if budget > deadTimeout {
+		return deadTimeout
+	}
+	return budget
+}
 
 var errHY2DeadPath = errors.New("hysteria2: dead path evicted")
 
@@ -712,16 +724,22 @@ type hy2HandshakeStreamConn struct {
 	owner         *Hysteria2
 	qc            *quic.Conn
 	threshold     time.Duration
+	initPktsRecv  uint64
 	firstReadDone atomic.Bool
 	evicted       atomic.Bool
 }
 
 func newHY2HandshakeStreamConn(c net.Conn, owner *Hysteria2, qc *quic.Conn, threshold time.Duration) net.Conn {
+	var initPktsRecv uint64
+	if qc != nil {
+		initPktsRecv = qc.ConnectionStats().PacketsReceived
+	}
 	return &hy2HandshakeStreamConn{
-		Conn:      c,
-		owner:     owner,
-		qc:        qc,
-		threshold: threshold,
+		Conn:         c,
+		owner:        owner,
+		qc:           qc,
+		threshold:    threshold,
+		initPktsRecv: initPktsRecv,
 	}
 }
 
@@ -737,8 +755,23 @@ func (s *hy2HandshakeStreamConn) HandshakeOnFirstRead() bool {
 	return true
 }
 
-func (s *hy2HandshakeStreamConn) nextReadCheckDelay(unanswered time.Duration) time.Duration {
-	wait := s.threshold - unanswered
+func (s *hy2HandshakeStreamConn) hasReceivedServerFrames() bool {
+	return s.qc != nil && s.qc.ConnectionStats().PacketsReceived > s.initPktsRecv
+}
+
+func (s *hy2HandshakeStreamConn) effectiveThreshold() time.Duration {
+	if s.threshold <= 0 || s.qc == nil || s.firstReadDone.Load() || s.hasReceivedServerFrames() {
+		return s.threshold
+	}
+	hopThreshold := hy2ReactiveHopThreshold
+	if s.owner != nil {
+		hopThreshold = s.owner.hopThresholdForConn(s.qc)
+	}
+	return hy2UnconfirmedDeadPathBudget(s.threshold, hopThreshold)
+}
+
+func (s *hy2HandshakeStreamConn) nextReadCheckDelay(unanswered, threshold time.Duration) time.Duration {
+	wait := threshold - unanswered
 	if s.owner != nil && s.owner.canReactivePortHop() {
 		if hopWait := s.owner.nextReactiveHopDelay(s.qc, unanswered); hopWait > 0 && hopWait < wait {
 			wait = hopWait
@@ -756,8 +789,9 @@ func (s *hy2HandshakeStreamConn) Read(p []byte) (int, error) {
 	}
 
 	if s.qc != nil && s.threshold > 0 && s.qc.Context().Err() == nil {
+		threshold := s.effectiveThreshold()
 		unanswered := s.qc.UnansweredAckElicitingDuration()
-		if unanswered >= s.threshold {
+		if threshold > 0 && unanswered >= threshold {
 			s.evicted.Store(true)
 			if s.owner != nil {
 				s.owner.evictQUICConn(s.qc)
@@ -766,7 +800,7 @@ func (s *hy2HandshakeStreamConn) Read(p []byte) (int, error) {
 			if s.owner != nil {
 				s.owner.maybeReactivePortHop(s.qc)
 			}
-			wait := s.nextReadCheckDelay(unanswered)
+			wait := s.nextReadCheckDelay(unanswered, threshold)
 			if s.qc.Context().Err() == nil {
 				var timerMu sync.Mutex
 				var stopped bool
@@ -778,8 +812,9 @@ func (s *hy2HandshakeStreamConn) Read(p []byte) (int, error) {
 					if stopped || s.firstReadDone.Load() || s.qc.Context().Err() != nil {
 						return
 					}
+					curThreshold := s.effectiveThreshold()
 					curUnanswered := s.qc.UnansweredAckElicitingDuration()
-					if curUnanswered >= s.threshold {
+					if curThreshold > 0 && curUnanswered >= curThreshold {
 						s.evicted.Store(true)
 						if s.owner != nil {
 							s.owner.evictQUICConn(s.qc)
@@ -789,7 +824,7 @@ func (s *hy2HandshakeStreamConn) Read(p []byte) (int, error) {
 					if s.owner != nil {
 						s.owner.maybeReactivePortHop(s.qc)
 					}
-					next := s.nextReadCheckDelay(curUnanswered)
+					next := s.nextReadCheckDelay(curUnanswered, curThreshold)
 					if timer != nil {
 						timer.Reset(next)
 					}
@@ -810,8 +845,9 @@ func (s *hy2HandshakeStreamConn) Read(p []byte) (int, error) {
 	}
 
 	n, err := s.Conn.Read(p)
+	postThreshold := s.effectiveThreshold()
 	s.firstReadDone.Store(true)
-	if s.qc != nil && s.threshold > 0 && err != nil && s.qc.UnansweredAckElicitingDuration() >= s.threshold {
+	if n == 0 && err != nil && s.qc != nil && postThreshold > 0 && s.qc.UnansweredAckElicitingDuration() >= postThreshold {
 		s.evicted.Store(true)
 		if s.owner != nil {
 			s.owner.evictQUICConn(s.qc)

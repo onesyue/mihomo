@@ -40,7 +40,12 @@ type GroupBase struct {
 	providerVersions []uint32
 	providerProxies  []C.Proxy
 
-	breaker passiveCircuitBreaker
+	breaker      passiveCircuitBreaker
+	probeMu      sync.Mutex
+	probeCtx     context.Context
+	cancelProbes context.CancelFunc
+	probeWG      sync.WaitGroup
+	probesClosed bool
 }
 
 type GroupBaseOption struct {
@@ -79,6 +84,7 @@ func NewGroupBase(opt GroupBaseOption) *GroupBase {
 		}
 	}
 
+	probeCtx, cancelProbes := context.WithCancel(context.Background())
 	gb := &GroupBase{
 		Base:              outbound.NewBase(outbound.BaseOption{Name: opt.Name, Type: opt.Type}),
 		hidden:            opt.Hidden,
@@ -91,6 +97,8 @@ func NewGroupBase(opt GroupBaseOption) *GroupBase {
 		testTimeout:       opt.TestTimeout,
 		maxFailedTimes:    opt.MaxFailedTimes,
 		emptyFallback:     opt.EmptyFallback,
+		probeCtx:          probeCtx,
+		cancelProbes:      cancelProbes,
 	}
 
 	if gb.testTimeout == 0 {
@@ -336,4 +344,90 @@ func (gb *GroupBase) onDialSuccess() {
 	if !gb.failedTesting.Load() {
 		gb.failedTimes.Store(0)
 	}
+}
+
+func (gb *GroupBase) cancelQuarantineProbes() {
+	if gb == nil {
+		return
+	}
+	gb.probeMu.Lock()
+	gb.probesClosed = true
+	cancel := gb.cancelProbes
+	gb.probeMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	gb.probeWG.Wait()
+}
+
+func (gb *GroupBase) Close() error {
+	gb.cancelQuarantineProbes()
+	return gb.Base.Close()
+}
+
+// probeQuarantinedCandidate triggers a bounded singleflight single-proxy async
+// URLTest when candidate enters passive quarantine while at least one healthy
+// non-quarantined peer remains available to carry group traffic. This flips a
+// blackholed primary's AliveForTestUrl to false without waiting for the 180s
+// periodic sweep or re-probing healthy peers.
+func (gb *GroupBase) probeQuarantinedCandidate(candidate C.Proxy, testURL, expectedStatusStr string, onComplete func()) {
+	if gb == nil || candidate == nil || testURL == "" {
+		return
+	}
+	if isNonProxyAdapterType(proxyAdapterType(candidate)) || hasNilEmbeddedCProxy(candidate) {
+		return
+	}
+	if !candidate.AliveForTestUrl(testURL) {
+		return
+	}
+	proxies := gb.GetProxies(false)
+	if len(proxies) <= 1 || !gb.breaker.anyNonQuarantinedAlive(proxies, testURL, time.Now()) {
+		return
+	}
+	if !gb.breaker.tryAcquireProbe(candidate) {
+		return
+	}
+
+	gb.probeMu.Lock()
+	if gb.probesClosed || gb.probeCtx == nil || gb.probeCtx.Err() != nil {
+		gb.probeMu.Unlock()
+		gb.breaker.releaseProbe(candidate)
+		return
+	}
+	baseCtx := gb.probeCtx
+	gb.probeWG.Add(1)
+	gb.probeMu.Unlock()
+
+	timeout := maxQuarantineSingleProbeTimeout
+	if gb.testTimeout > 0 {
+		if configured := time.Duration(gb.testTimeout) * time.Millisecond; configured < timeout {
+			timeout = configured
+		}
+	}
+	var expectedStatus utils.IntRanges[uint16]
+	if expectedStatusStr != "" {
+		expectedStatus, _ = utils.NewUnsignedRanges[uint16](expectedStatusStr)
+	}
+
+	go func() {
+		defer gb.probeWG.Done()
+		defer gb.breaker.releaseProbe(candidate)
+		defer func() {
+			_ = recover()
+		}()
+
+		ctx, cancel := context.WithTimeout(baseCtx, timeout)
+		defer cancel()
+
+		delay, err := candidate.URLTest(ctx, testURL, expectedStatus)
+		if baseCtx.Err() != nil {
+			return
+		}
+		if err == nil && delay > 0 {
+			gb.breaker.recordSuccess(candidate)
+		}
+		if onComplete != nil {
+			onComplete()
+		}
+	}()
 }

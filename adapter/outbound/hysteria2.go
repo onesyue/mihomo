@@ -184,12 +184,16 @@ type Hysteria2 struct {
 	geckoMaxPacketSize      int
 	reactiveHopThreshold    time.Duration
 	reactiveHopCooldown     time.Duration
+	deadPathTimeout         time.Duration
 	activeQuicConn          atomic.Pointer[quic.Conn]
 	lastReactiveHopUnixNano atomic.Int64
 	reactiveWatcherIdle     atomic.Bool
 	reactiveWatcherLoops    atomic.Uint64
 	reactiveWakeCh          chan struct{}
 	rebindMu                sync.Mutex
+	watcherMu               sync.Mutex
+	watcherWG               sync.WaitGroup
+	closed                  bool
 }
 
 // SupportsSafeDialRetry reports whether DialContext establishes the QUIC
@@ -225,6 +229,13 @@ func effectiveHY2ReactiveHopThreshold(base, srtt, deadTimeout time.Duration) tim
 	return thresh
 }
 
+func (h *Hysteria2) effectiveDeadPathTimeout() time.Duration {
+	if h != nil && h.deadPathTimeout != 0 {
+		return h.deadPathTimeout
+	}
+	return hy2DeadPathTimeout
+}
+
 func (h *Hysteria2) hopThresholdForConn(qc *quic.Conn) time.Duration {
 	if h != nil && h.reactiveHopThreshold > 0 {
 		return h.reactiveHopThreshold
@@ -233,7 +244,7 @@ func (h *Hysteria2) hopThresholdForConn(qc *quic.Conn) time.Duration {
 	if qc != nil {
 		srtt = qc.ConnectionStats().SmoothedRTT
 	}
-	return effectiveHY2ReactiveHopThreshold(hy2ReactiveHopThreshold, srtt, hy2DeadPathTimeout)
+	return effectiveHY2ReactiveHopThreshold(hy2ReactiveHopThreshold, srtt, h.effectiveDeadPathTimeout())
 }
 
 func (h *Hysteria2) hopCooldown() time.Duration {
@@ -387,11 +398,7 @@ func (h *Hysteria2) maybeReactivePortHop(qc *quic.Conn) bool {
 	if unanswered < hopThreshold {
 		return false
 	}
-	if deadThreshold := hy2DeadPathTimeout; deadThreshold > 0 && unanswered >= deadThreshold {
-		return false
-	}
-	currentUDPAddr, ok := qc.RemoteAddr().(*net.UDPAddr)
-	if !ok || currentUDPAddr == nil {
+	if deadThreshold := h.effectiveDeadPathTimeout(); deadThreshold > 0 && unanswered >= deadThreshold {
 		return false
 	}
 
@@ -526,7 +533,7 @@ func (h *Hysteria2) maybeEvictServerDNSOnDialFailure(ctxAliveBeforeDial bool, ct
 }
 
 func (h *Hysteria2) evictStaleQUICConn() {
-	threshold := hy2DeadPathTimeout
+	threshold := h.effectiveDeadPathTimeout()
 	if threshold <= 0 {
 		return
 	}
@@ -607,7 +614,7 @@ func (h *Hysteria2) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.
 		h.maybeEvictServerDNSOnDialFailure(ctxAliveBeforeDial, ctx, err)
 		return nil, err
 	}
-	return NewConn(newHY2HandshakeStreamConn(c, h, h.activeQuicConn.Load(), hy2DeadPathTimeout), h), nil
+	return NewConn(newHY2HandshakeStreamConn(c, h, h.activeQuicConn.Load(), h.effectiveDeadPathTimeout()), h), nil
 }
 
 func (h *Hysteria2) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (_ C.PacketConn, err error) {
@@ -635,8 +642,9 @@ func (h *Hysteria2) PreWarmTransport(ctx context.Context) error {
 	if h == nil || h.client == nil {
 		return nil
 	}
+	deadTimeout := h.effectiveDeadPathTimeout()
 	if qc := h.activeQuicConn.Load(); qc != nil && qc.Context().Err() == nil &&
-		(hy2DeadPathTimeout <= 0 || qc.UnansweredAckElicitingDuration() < hy2DeadPathTimeout) {
+		(deadTimeout <= 0 || qc.UnansweredAckElicitingDuration() < deadTimeout) {
 		return nil
 	}
 	if ctx == nil {
@@ -682,13 +690,20 @@ func (h *Hysteria2) ResetTransport() {
 
 // Close implements C.ProxyAdapter
 func (h *Hysteria2) Close() error {
-	if qc := h.activeQuicConn.Swap(nil); qc != nil {
+	h.watcherMu.Lock()
+	h.closed = true
+	qc := h.activeQuicConn.Swap(nil)
+	h.watcherMu.Unlock()
+
+	if qc != nil {
 		_ = qc.CloseWithError(0, "proxy removed")
 	}
+	var err error
 	if h.client != nil {
-		return h.client.CloseWithError(errors.New("proxy removed"))
+		err = h.client.CloseWithError(errors.New("proxy removed"))
 	}
-	return nil
+	h.watcherWG.Wait()
+	return err
 }
 
 // ProxyInfo implements C.ProxyAdapter
@@ -711,8 +726,9 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
 			RoutingMark:  option.RoutingMark,
 			Prefer:       option.IPVersion,
 		}),
-		option:         &option,
-		reactiveWakeCh: make(chan struct{}, 1),
+		option:          &option,
+		deadPathTimeout: hy2DeadPathTimeout,
+		reactiveWakeCh:  make(chan struct{}, 1),
 	}
 	outbound.dialer = option.NewDialer(outbound.DialOptions())
 
@@ -847,9 +863,20 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
 			if err == nil && qc != nil {
 				outbound.lastReactiveHopUnixNano.Store(0)
 				outbound.reactiveWatcherIdle.Store(false)
-				outbound.activeQuicConn.Store(qc)
-				if outbound.canReactivePortHop() {
-					go outbound.watchReactivePortHop(qc)
+				outbound.watcherMu.Lock()
+				if outbound.closed {
+					outbound.watcherMu.Unlock()
+					_ = qc.CloseWithError(0, "proxy removed")
+				} else {
+					outbound.activeQuicConn.Store(qc)
+					if outbound.canReactivePortHop() {
+						outbound.watcherWG.Add(1)
+						go func() {
+							defer outbound.watcherWG.Done()
+							outbound.watchReactivePortHop(qc)
+						}()
+					}
+					outbound.watcherMu.Unlock()
 				}
 			}
 			return pc, qc, err
@@ -884,8 +911,10 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
 			if end < start {
 				end = start
 			}
-			clientOptions.HopInterval = time.Duration(start) * time.Second
-			clientOptions.HopIntervalMax = time.Duration(end) * time.Second
+			if !outbound.canReactivePortHop() {
+				clientOptions.HopInterval = time.Duration(start) * time.Second
+				clientOptions.HopIntervalMax = time.Duration(end) * time.Second
+			}
 			clientOptions.ServerPorts = serverPorts
 		}
 	}
