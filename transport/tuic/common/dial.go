@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"time"
 
+	"github.com/metacubex/mihomo/common/probestage"
 	"github.com/metacubex/mihomo/component/dialer"
 	"github.com/metacubex/mihomo/component/reachhook"
 	"github.com/metacubex/mihomo/component/resolver"
@@ -32,6 +33,11 @@ func DialQuic(ctx context.Context, address string, opts []dialer.Option, pDialer
 			if err != nil {
 				return nil, err
 			}
+			connectStart := time.Now()
+			probestage.BeginConnect(ctx)
+			defer func() {
+				probestage.EndConnect(ctx, time.Since(connectStart))
+			}()
 			udpAddr := net.UDPAddrFromAddrPort(addrPort)
 			packetConn, err := pDialer.ListenPacket(ctx, "udp", "", udpAddr.AddrPort())
 			if err != nil {

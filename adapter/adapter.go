@@ -22,6 +22,7 @@ import (
 
 	"github.com/metacubex/http"
 	"github.com/metacubex/http/httptrace"
+	"github.com/metacubex/tls"
 )
 
 var UnifiedDelay = atomic.NewBool(false)
@@ -215,9 +216,17 @@ func (p *Proxy) doURLTest(ctx context.Context, url string, expectedStatus utils.
 	}
 
 	start := time.Now()
+	firstStart := start
+	trace := probestage.FromContext(ctx)
 	instance, err := p.DialContext(ctx, &addr)
 	if err != nil {
+		if trace != nil {
+			trace.RecordTotalOnFailure(time.Since(firstStart))
+		}
 		return
+	}
+	if trace != nil {
+		trace.EnsureDialRecorded(time.Since(firstStart))
 	}
 	defer func() {
 		_ = instance.Close()
@@ -227,11 +236,59 @@ func (p *Proxy) doURLTest(ctx context.Context, url string, expectedStatus utils.
 	if err != nil {
 		return
 	}
-	if trace := probestage.FromContext(ctx); trace != nil && p.Type() == C.Hysteria2 && req.URL.Scheme == "https" {
-		// The target returned HTTP data over verified TLS. Opening the HY2
-		// stream or buffering the request alone does not prove delivery.
+	var firstAttemptDone stdatomic.Bool
+	var traceMu sync.Mutex
+	var targetTLSStart time.Time
+	var wroteReqAt time.Time
+	var gotTTFB stdatomic.Bool
+	if trace != nil {
+		isHY2HTTPS := p.Type() == C.Hysteria2 && req.URL.Scheme == "https"
 		ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
-			GotFirstResponseByte: trace.ReachedTargetResponse,
+			TLSHandshakeStart: func() {
+				if firstAttemptDone.Load() {
+					return
+				}
+				traceMu.Lock()
+				targetTLSStart = time.Now()
+				traceMu.Unlock()
+				probestage.BeginTLS(ctx)
+			},
+			TLSHandshakeDone: func(_ tls.ConnectionState, _ error) {
+				if firstAttemptDone.Load() {
+					return
+				}
+				traceMu.Lock()
+				started := targetTLSStart
+				traceMu.Unlock()
+				if !started.IsZero() {
+					probestage.EndTLS(ctx, time.Since(started))
+				}
+			},
+			WroteRequest: func(_ httptrace.WroteRequestInfo) {
+				if firstAttemptDone.Load() {
+					return
+				}
+				traceMu.Lock()
+				wroteReqAt = time.Now()
+				traceMu.Unlock()
+				probestage.BeginTTFB(ctx)
+			},
+			GotFirstResponseByte: func() {
+				if isHY2HTTPS {
+					// The target returned HTTP data over verified TLS. Opening the HY2
+					// stream or buffering the request alone does not prove delivery.
+					trace.ReachedTargetResponse()
+				}
+				if firstAttemptDone.Load() {
+					return
+				}
+				traceMu.Lock()
+				base := wroteReqAt
+				traceMu.Unlock()
+				if !base.IsZero() && gotTTFB.CompareAndSwap(false, true) {
+					probestage.EndTTFB(ctx, time.Since(base))
+				}
+			},
 		})
 	}
 	req = req.WithContext(ctx)
@@ -263,9 +320,35 @@ func (p *Proxy) doURLTest(ctx context.Context, url string, expectedStatus utils.
 
 	defer client.CloseIdleConnections()
 
+	reqStartAt := time.Now()
+	if trace != nil && req.URL.Scheme != "https" {
+		probestage.BeginTTFB(ctx)
+	}
 	resp, err := client.Do(req)
 	if err != nil {
+		if trace != nil {
+			traceMu.Lock()
+			base := wroteReqAt
+			traceMu.Unlock()
+			if !base.IsZero() && gotTTFB.CompareAndSwap(false, true) {
+				probestage.EndTTFB(ctx, time.Since(base))
+			} else if req.URL.Scheme != "https" && gotTTFB.CompareAndSwap(false, true) {
+				probestage.EndTTFB(ctx, time.Since(reqStartAt))
+			}
+			trace.RecordTotalOnFailure(time.Since(firstStart))
+		}
 		return
+	}
+	firstAttemptDone.Store(true)
+	firstTotalElapsed := time.Since(firstStart)
+	if trace != nil && gotTTFB.CompareAndSwap(false, true) {
+		traceMu.Lock()
+		base := wroteReqAt
+		traceMu.Unlock()
+		if base.IsZero() {
+			base = reqStartAt
+		}
+		probestage.EndTTFB(ctx, time.Since(base))
 	}
 
 	_ = resp.Body.Close()
@@ -291,6 +374,9 @@ func (p *Proxy) doURLTest(ctx context.Context, url string, expectedStatus utils.
 	}
 
 	satisfied = resp != nil && (expectedStatus == nil || expectedStatus.Check(uint16(resp.StatusCode)))
+	if trace != nil {
+		trace.EnsureCompleteOnSuccess(firstTotalElapsed)
+	}
 	t = uint16(time.Since(start) / time.Millisecond)
 	if t == 0 {
 		// a zero delay means a failed test to callers, so report a test

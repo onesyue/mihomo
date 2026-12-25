@@ -25,6 +25,15 @@ func withHosts(mapping *lru.LruCache[netip.Addr, string]) middleware {
 		return func(ctx *icontext.DNSContext, r *D.Msg) (*D.Msg, error) {
 			q := r.Question[0]
 
+			if q.Qclass == D.ClassINET && (q.Qtype == D.TypeSVCB || q.Qtype == D.TypeHTTPS) {
+				host := strings.TrimRight(q.Name, ".")
+				if record, ok := resolver.DefaultHosts.Search(host, false); ok && record != nil && !record.IsDomain {
+					ctx.SetType(icontext.DNSTypeHost)
+					return handleMsgWithEmptyAnswer(r), nil
+				}
+				return next(ctx, r)
+			}
+
 			if !isIPRequest(q) {
 				return next(ctx, r)
 			}
@@ -101,7 +110,8 @@ func withMapping(mapping *lru.LruCache[netip.Addr, string]) middleware {
 		return func(ctx *icontext.DNSContext, r *D.Msg) (*D.Msg, error) {
 			q := r.Question[0]
 
-			if !isIPRequest(q) {
+			isSVCBReq := q.Qclass == D.ClassINET && (q.Qtype == D.TypeSVCB || q.Qtype == D.TypeHTTPS)
+			if !isIPRequest(q) && !isSVCBReq {
 				return next(ctx, r)
 			}
 
@@ -111,34 +121,67 @@ func withMapping(mapping *lru.LruCache[netip.Addr, string]) middleware {
 			}
 
 			host := strings.TrimRight(q.Name, ".")
-
-			for _, ans := range msg.Answer {
-				var ip netip.Addr
-				var ttl uint32
-
-				switch a := ans.(type) {
-				case *D.A:
-					ip, _ = netip.AddrFromSlice(a.A)
-					ttl = a.Hdr.Ttl
-				case *D.AAAA:
-					ip, _ = netip.AddrFromSlice(a.AAAA)
-					ttl = a.Hdr.Ttl
-				default:
-					continue
-				}
-				if !ip.IsValid() {
-					continue
-				}
-				if !ip.IsGlobalUnicast() {
-					continue
+			now := time.Now()
+			recordMapping := func(ip netip.Addr, ttl uint32) {
+				if !ip.IsValid() || !ip.IsGlobalUnicast() {
+					return
 				}
 				ip = ip.Unmap()
-
 				if ttl < 1 {
 					ttl = 1
 				}
+				mapping.SetWithExpire(ip, host, now.Add(time.Second*time.Duration(ttl)))
+			}
+			recordSVCBHints := func(ttl uint32, values []D.SVCBKeyValue) {
+				for _, kv := range values {
+					switch v := kv.(type) {
+					case *D.SVCBIPv4Hint:
+						for _, rawIP := range v.Hint {
+							ip, _ := netip.AddrFromSlice(rawIP)
+							recordMapping(ip, ttl)
+						}
+					case *D.SVCBIPv6Hint:
+						for _, rawIP := range v.Hint {
+							ip, _ := netip.AddrFromSlice(rawIP)
+							recordMapping(ip, ttl)
+						}
+					}
+				}
+			}
 
-				mapping.SetWithExpire(ip, host, time.Now().Add(time.Second*time.Duration(ttl)))
+			for _, ans := range msg.Answer {
+				switch a := ans.(type) {
+				case *D.A:
+					ip, _ := netip.AddrFromSlice(a.A)
+					recordMapping(ip, a.Hdr.Ttl)
+				case *D.AAAA:
+					ip, _ := netip.AddrFromSlice(a.AAAA)
+					recordMapping(ip, a.Hdr.Ttl)
+				case *D.HTTPS:
+					if a.Priority > 0 {
+						recordSVCBHints(a.Hdr.Ttl, a.Value)
+					}
+				case *D.SVCB:
+					if a.Priority > 0 {
+						recordSVCBHints(a.Hdr.Ttl, a.Value)
+					}
+				}
+			}
+			if isSVCBReq {
+				for _, extra := range msg.Extra {
+					switch a := extra.(type) {
+					case *D.A:
+						if strings.EqualFold(a.Hdr.Name, q.Name) {
+							ip, _ := netip.AddrFromSlice(a.A)
+							recordMapping(ip, a.Hdr.Ttl)
+						}
+					case *D.AAAA:
+						if strings.EqualFold(a.Hdr.Name, q.Name) {
+							ip, _ := netip.AddrFromSlice(a.AAAA)
+							recordMapping(ip, a.Hdr.Ttl)
+						}
+					}
+				}
 			}
 
 			return msg, nil
@@ -160,6 +203,7 @@ func withFakeIP(skipper *fakeip.Skipper, fakePool *fakeip.Pool, fakePool6 *fakei
 			switch q.Qtype {
 			case D.TypeA:
 				if fakePool == nil {
+					ctx.SetType(icontext.DNSTypeFakeIP)
 					return handleMsgWithEmptyAnswer(r), nil
 				}
 				ip := fakePool.Lookup(host)
@@ -169,6 +213,7 @@ func withFakeIP(skipper *fakeip.Skipper, fakePool *fakeip.Pool, fakePool6 *fakei
 				}
 			case D.TypeAAAA:
 				if fakePool6 == nil {
+					ctx.SetType(icontext.DNSTypeFakeIP)
 					return handleMsgWithEmptyAnswer(r), nil
 				}
 				ip := fakePool6.Lookup(host)
@@ -177,6 +222,7 @@ func withFakeIP(skipper *fakeip.Skipper, fakePool *fakeip.Pool, fakePool6 *fakei
 					AAAA: ip.AsSlice(),
 				}
 			case D.TypeSVCB, D.TypeHTTPS:
+				ctx.SetType(icontext.DNSTypeFakeIP)
 				return handleMsgWithEmptyAnswer(r), nil
 			default:
 				return next(ctx, r)

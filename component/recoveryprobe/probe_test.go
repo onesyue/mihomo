@@ -16,6 +16,9 @@ import (
 	"github.com/metacubex/mihomo/adapter/outbound"
 	"github.com/metacubex/mihomo/adapter/outboundgroup"
 	"github.com/metacubex/mihomo/adapter/provider"
+	"github.com/metacubex/mihomo/component/ca"
+	"github.com/metacubex/mihomo/component/dialer"
+	"github.com/metacubex/mihomo/component/resolver"
 	C "github.com/metacubex/mihomo/constant"
 	P "github.com/metacubex/mihomo/constant/provider"
 )
@@ -363,5 +366,170 @@ func TestDefaultInterCandidatePauseCadence80To200ms(t *testing.T) {
 		if d < 80*time.Millisecond || d >= 200*time.Millisecond {
 			t.Fatalf("default recoveryprobe inter-candidate pause %v outside [80ms, 200ms)", d)
 		}
+	}
+}
+
+type dialerBackedProbeLeaf struct {
+	*outbound.Base
+	targetAddr string
+}
+
+func (p *dialerBackedProbeLeaf) DialContext(ctx context.Context, _ *C.Metadata) (C.Conn, error) {
+	conn, err := dialer.DialContext(ctx, "tcp", p.targetAddr)
+	if err != nil {
+		return nil, err
+	}
+	return outbound.NewConn(conn, p), nil
+}
+
+func TestProbeWaterfallBreakdownOnHTTPSAndFailureStages(t *testing.T) {
+	tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer tlsSrv.Close()
+	if err := ca.AddCertificate(string(tlsSrv.Certificate().Raw)); err != nil {
+		t.Fatal(err)
+	}
+	defer ca.ResetCertificate()
+
+	closedLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	closedAddr := closedLn.Addr().String()
+	_ = closedLn.Close()
+
+	// 1) Healthy HTTPS candidate populates all 5 waterfall fields (dns_ms, connect_ms, tls_ms, ttfb_ms, total_ms) and omits failure_stage.
+	currentDead := adapter.NewProxy(&testProbeLeaf{
+		Base: outbound.NewBase(outbound.BaseOption{Name: "current", Type: C.Vless}),
+		fail: true,
+	})
+	connectFail := adapter.NewProxy(&dialerBackedProbeLeaf{
+		Base:       outbound.NewBase(outbound.BaseOption{Name: "tcp-dead", Type: C.Vless}),
+		targetAddr: closedAddr,
+	})
+	httpsGood := adapter.NewProxy(&dialerBackedProbeLeaf{
+		Base:       outbound.NewBase(outbound.BaseOption{Name: "https-good", Type: C.Hysteria2}),
+		targetAddr: tlsSrv.Listener.Addr().String(),
+	})
+
+	members := []C.Proxy{currentDead, connectFail, httpsGood}
+	hc := provider.NewHealthCheck(members, "", 0, 0, true, nil)
+	pd, err := provider.NewCompatibleProvider("wf-provider", members, hc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pd.Close()
+	sel, err := outboundgroup.NewSelector(
+		outboundgroup.GroupCommonOption{Name: "main"},
+		outboundgroup.SelectorOption{DefaultSelected: "current"},
+		members[0],
+		[]P.ProxyProvider{pd},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxies := map[string]C.Proxy{
+		"main":       adapter.NewProxy(sel),
+		"current":    currentDead,
+		"tcp-dead":   connectFail,
+		"https-good": httpsGood,
+	}
+	eng := New(func(name string) (C.Proxy, bool) {
+		p, ok := proxies[name]
+		return p, ok
+	}, func() bool { return true })
+	eng.SetTargetForTest(tlsSrv.URL)
+	eng.SetPauseForTest(func() time.Duration { return 0 })
+
+	okRes := eng.Probe(context.Background(), Request{
+		Schema:      1,
+		Episode:     "ep-wf-https-ok",
+		Root:        "main",
+		Current:     Selection{Group: "main", Selection: "current"},
+		ProbeTarget: "default-204",
+		DryRun:      true,
+		Candidates: []Candidate{
+			{Group: "main", Node: "tcp-dead"},
+			{Group: "main", Node: "https-good"},
+		},
+	})
+	if okRes.Status != "healthy_candidate" || okRes.FailureStage != "" {
+		t.Fatalf("expected healthy_candidate with empty failure_stage, got %+v", okRes)
+	}
+	if okRes.DNSMS == nil || okRes.ConnectMS == nil || okRes.TLSMS == nil || okRes.TTFBMS == nil || okRes.TotalMS == nil {
+		t.Fatalf("missing waterfall stage fields on healthy HTTPS probe: %+v", okRes)
+	}
+	if *okRes.DNSMS < 0 || *okRes.ConnectMS < 0 || *okRes.TLSMS < 0 || *okRes.TTFBMS < 0 || *okRes.TotalMS < 0 {
+		t.Fatalf("negative waterfall stage timing: %+v", okRes)
+	}
+
+	// 2) Failed real TCP connect candidate populates dns_ms, connect_ms, total_ms, failure_stage="tcp_connect" while leaving unreached tls_ms/ttfb_ms nil.
+	failRes := eng.Probe(context.Background(), Request{
+		Schema:      1,
+		Episode:     "ep-wf-tcp-fail",
+		Root:        "main",
+		Current:     Selection{Group: "main", Selection: "current"},
+		ProbeTarget: "default-204",
+		DryRun:      true,
+		Candidates:  []Candidate{{Group: "main", Node: "tcp-dead"}},
+	})
+	if failRes.Status != "budget_exhausted" || failRes.FailureStage != "tcp_connect" {
+		t.Fatalf("expected budget_exhausted with tcp_connect failure_stage, got %+v", failRes)
+	}
+	if failRes.DNSMS == nil || failRes.ConnectMS == nil || failRes.TotalMS == nil || failRes.TLSMS != nil || failRes.TTFBMS != nil {
+		t.Fatalf("unexpected partial waterfall on tcp_connect failure: %+v", failRes)
+	}
+
+	// 3) Uninstrumented synthetic error stub omits all optional waterfall/failure_stage fields so legacy wire goldens stay byte-identical.
+	onlyStub := adapter.NewProxy(&testProbeLeaf{
+		Base: outbound.NewBase(outbound.BaseOption{Name: "only", Type: C.Vless}),
+		fail: true,
+	})
+	directSeat := adapter.NewProxy(&testProbeLeaf{
+		Base: outbound.NewBase(outbound.BaseOption{Name: "seat", Type: C.Direct}),
+	})
+	stubMembers := []C.Proxy{directSeat, onlyStub}
+	stubHC := provider.NewHealthCheck(stubMembers, "", 0, 0, true, nil)
+	stubPD, err := provider.NewCompatibleProvider("stub-provider", stubMembers, stubHC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stubPD.Close()
+	stubSel, err := outboundgroup.NewSelector(
+		outboundgroup.GroupCommonOption{Name: "main"},
+		outboundgroup.SelectorOption{DefaultSelected: "seat"},
+		stubMembers[0],
+		[]P.ProxyProvider{stubPD},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stubMap := map[string]C.Proxy{"main": adapter.NewProxy(stubSel), "seat": directSeat, "only": onlyStub}
+	stubEng := New(func(name string) (C.Proxy, bool) {
+		p, ok := stubMap[name]
+		return p, ok
+	}, func() bool { return true })
+	stubEng.SetTargetForTest(tlsSrv.URL)
+	stubRes := stubEng.Probe(context.Background(), Request{
+		Schema:      1,
+		Episode:     "episode-1",
+		Root:        "main",
+		Current:     Selection{Group: "main", Selection: "seat"},
+		ProbeTarget: "default-204",
+		Candidates:  []Candidate{{Group: "main", Node: "only"}},
+	})
+	rawBytes, err := json.Marshal(stubRes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const wantLegacyGolden = `{"schema":1,"episode":"episode-1","status":"exhausted","route":[],"checked_this_episode":true,"attempted":1,"failed":1,"eligible":1,"unattempted":0,"protocol_attempts":{"hysteria2":0,"vless":1}}`
+	if string(rawBytes) != wantLegacyGolden {
+		t.Fatalf("legacy exhaustion wire golden drifted:\ngot:  %s\nwant: %s", string(rawBytes), wantLegacyGolden)
+	}
+
+	// 4) DNS failure classification maps resolver.ErrIPNotFound to "dns" without leaking hostname.
+	if got := classifyRecoveryFailure(nil, resolver.ErrIPNotFound, true); got != "dns" {
+		t.Fatalf("expected dns failure stage, got %q", got)
 	}
 }

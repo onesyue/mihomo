@@ -75,3 +75,53 @@ func TestStoppedWaiterKeepsItsLastStage(t *testing.T) {
 		t.Fatalf("final waiter acquired a later stage: %s", got)
 	}
 }
+
+func TestWaterfallIsolationMirroringAndUninstrumentedSilence(t *testing.T) {
+	_, uninstrumented := New(context.Background())
+	uninstrumented.RecordTotalOnFailure(120_000_000)
+	if uninstrumented.HasWaterfall() {
+		t.Fatal("uninstrumented synthetic failure must not emit waterfall fields")
+	}
+	emptyWF := uninstrumented.Waterfall()
+	if emptyWF.DNSMS != nil || emptyWF.ConnectMS != nil || emptyWF.TLSMS != nil || emptyWF.TTFBMS != nil || emptyWF.TotalMS != nil {
+		t.Fatalf("expected all nil pointers on uninstrumented trace, got %+v", emptyWF)
+	}
+
+	leaderCtx, leader := New(context.Background())
+	sharedCtx, root := StartShared(leaderCtx)
+	_, joiner := New(context.Background())
+
+	BeginDNS(sharedCtx)
+	EndDNS(sharedCtx, 4_000_000) // 4ms
+	BeginConnect(sharedCtx)
+	EndConnect(sharedCtx, 18_000_000) // 18ms
+	root.Mirror(joiner)
+
+	BeginTLS(sharedCtx)
+	EndTLS(sharedCtx, 25_000_000) // 25ms proxy TLS
+	root.StopMirroring(leader)    // leader leaves before target TLS & TTFB
+
+	BeginTLS(sharedCtx)
+	EndTLS(sharedCtx, 30_000_000) // +30ms target HTTPS TLS = 55ms
+	BeginTTFB(sharedCtx)
+	EndTTFB(sharedCtx, 40_000_000)            // 40ms TTFB
+	root.EnsureCompleteOnSuccess(120_000_000) // 120ms total
+	root.StopMirroring(joiner)
+
+	leaderWF := leader.Waterfall()
+	if leaderWF.DNSMS == nil || *leaderWF.DNSMS != 4 ||
+		leaderWF.ConnectMS == nil || *leaderWF.ConnectMS != 18 ||
+		leaderWF.TLSMS == nil || *leaderWF.TLSMS != 25 ||
+		leaderWF.TTFBMS != nil || leaderWF.TotalMS != nil {
+		t.Fatalf("departed leader acquired post-stop waterfall timings: %+v", leaderWF)
+	}
+
+	joinerWF := joiner.Waterfall()
+	if joinerWF.DNSMS == nil || *joinerWF.DNSMS != 4 ||
+		joinerWF.ConnectMS == nil || *joinerWF.ConnectMS != 18 ||
+		joinerWF.TLSMS == nil || *joinerWF.TLSMS != 55 ||
+		joinerWF.TTFBMS == nil || *joinerWF.TTFBMS != 40 ||
+		joinerWF.TotalMS == nil || *joinerWF.TotalMS != 120 {
+		t.Fatalf("active joiner missed waterfall accumulation: %+v", joinerWF)
+	}
+}

@@ -239,9 +239,28 @@ func getProxyDelay(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	render.JSON(w, r, render.M{
+	resp := render.M{
 		"delay": delay,
-	})
+	}
+	if stages.HasWaterfall() {
+		wf := stages.Waterfall()
+		if wf.DNSMS != nil {
+			resp["dns_ms"] = *wf.DNSMS
+		}
+		if wf.ConnectMS != nil {
+			resp["connect_ms"] = *wf.ConnectMS
+		}
+		if wf.TLSMS != nil {
+			resp["tls_ms"] = *wf.TLSMS
+		}
+		if wf.TTFBMS != nil {
+			resp["ttfb_ms"] = *wf.TTFBMS
+		}
+		if wf.TotalMS != nil {
+			resp["total_ms"] = *wf.TotalMS
+		}
+	}
+	render.JSON(w, r, resp)
 }
 
 func unfixedProxy(w http.ResponseWriter, r *http.Request) {

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/metacubex/mihomo/common/atomic"
+	"github.com/metacubex/mihomo/common/probestage"
 	"github.com/metacubex/mihomo/component/keepalive"
 	"github.com/metacubex/mihomo/component/mptcp"
 	"github.com/metacubex/mihomo/component/reachhook"
@@ -59,6 +60,12 @@ func DialContext(ctx context.Context, network, address string, options ...Option
 
 	ctxAliveBeforeConnect := ctx.Err() == nil
 	tcpConcurrent := GetTcpConcurrent()
+	trackConnect := isDirectSocketDialer(opt.netDialer) && probestage.FromContext(ctx) != nil
+	var connectStart time.Time
+	if trackConnect {
+		connectStart = time.Now()
+		probestage.BeginConnect(ctx)
+	}
 
 	var conn net.Conn
 	switch network {
@@ -80,6 +87,9 @@ func DialContext(ctx context.Context, network, address string, options ...Option
 		}
 	default:
 		return nil, ErrorInvalidedNetworkStack
+	}
+	if trackConnect {
+		probestage.EndConnect(ctx, time.Since(connectStart))
 	}
 	if err != nil && shouldEvictProxyHostOnDialFailure(ctxAliveBeforeConnect, ctx, host, opt) {
 		resolver.EvictProxyHostWithResolver(host, opt.resolver)
@@ -428,6 +438,14 @@ type dialResult struct {
 	isPrimary bool
 }
 
+func isDirectSocketDialer(nd NetDialer) bool {
+	if nd == nil {
+		return true
+	}
+	_, ok := nd.(*net.Dialer)
+	return ok
+}
+
 func parseAddr(ctx context.Context, network, address string, preferResolver resolver.Resolver) (string, []netip.Addr, string, error) {
 	host, port, err := net.SplitHostPort(address)
 	if err != nil {
@@ -438,6 +456,13 @@ func parseAddr(ctx context.Context, network, address string, preferResolver reso
 		preferResolver = resolver.ProxyServerHostResolver
 	}
 
+	trackDNS := probestage.FromContext(ctx) != nil
+	var dnsStart time.Time
+	if trackDNS {
+		dnsStart = time.Now()
+		probestage.BeginDNS(ctx)
+	}
+
 	var ips []netip.Addr
 	switch network {
 	case "tcp4", "udp4":
@@ -446,6 +471,9 @@ func parseAddr(ctx context.Context, network, address string, preferResolver reso
 		ips, err = resolver.LookupIPv6WithResolver(ctx, host, preferResolver)
 	default:
 		ips, err = resolver.LookupIPWithResolver(ctx, host, preferResolver)
+	}
+	if trackDNS {
+		probestage.EndDNS(ctx, time.Since(dnsStart))
 	}
 	if err != nil {
 		return "", nil, "-1", fmt.Errorf("dns resolve failed: %w", err)

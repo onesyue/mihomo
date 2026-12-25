@@ -28,17 +28,20 @@ import (
 
 // Values to configure HTTP and HTTP/2 transport.
 const (
-	// transportDefaultSendPingTimeout is the default timeout for pinging
-	// idle connections in HTTP/2 transport.
-	transportDefaultSendPingTimeout = 30 * time.Second
-
 	// transportDefaultIdleConnTimeout is the default timeout for idle
 	// connections in HTTP transport.
 	transportDefaultIdleConnTimeout = 5 * time.Minute
 
-	dialTimeout        = 10 * time.Second
+	dialTimeout = 10 * time.Second
 
-	maxElapsedTime  = time.Second * 30
+	maxElapsedTime = time.Second * 30
+
+	// Bound concurrent in-flight DoH exchanges and concurrent cold-start socket
+	// handshakes per upstream while preserving 0 Hz idle battery discipline.
+	maxConcurrentDoHRequests = 32
+	maxDoHConnsPerHost       = 8
+	maxDoHIdleConns          = 8
+	maxDoHIdleConnsPerHost   = 2
 )
 
 var DefaultHTTPVersions = []C.HTTPVersion{C.HTTPVersion11, C.HTTPVersion2}
@@ -63,6 +66,7 @@ type dnsOverHTTPS struct {
 	addr           string
 	skipCertVerify bool
 	nameCertVerify string
+	sem            chan struct{}
 }
 
 // type check
@@ -85,10 +89,13 @@ func newDoHClient(urlString string, r resolver.Resolver, preferH3 bool, params m
 		addr:   u.String(),
 		dialer: newDNSDialer(r, proxyAdapter, proxyName),
 		quicConfig: &quic.Config{
-			KeepAlivePeriod: QUICKeepAlivePeriod,
+			// Keep 0 Hz idle battery discipline: never emit periodic background
+			// QUIC keep-alive packets when no DNS queries are in flight.
+			KeepAlivePeriod: 0,
 			TokenStore:      newQUICTokenStore(),
 		},
 		httpVersions: httpVersions,
+		sem:          make(chan struct{}, maxConcurrentDoHRequests),
 	}
 
 	if params["skip-cert-verify"] == "true" {
@@ -107,6 +114,15 @@ func (doh *dnsOverHTTPS) Address() string {
 }
 
 func (doh *dnsOverHTTPS) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.Msg, err error) {
+	if doh.sem != nil {
+		select {
+		case doh.sem <- struct{}{}:
+			defer func() { <-doh.sem }()
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+
 	// Quote from https://www.rfc-editor.org/rfc/rfc8484.html:
 	// In order to maximize HTTP cache friendliness, DoH clients using media
 	// formats that include the ID field from the DNS message header, such
@@ -139,7 +155,7 @@ func (doh *dnsOverHTTPS) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.
 	// the case when the connection was closed (due to inactivity for example)
 	// AND the server refuses to open a 0-RTT connection.
 	for i := 0; isCached && doh.shouldRetry(err) && i < 2; i++ {
-		client, err = doh.resetClient(ctx, err)
+		client, err = doh.resetClientIfSame(ctx, client, err)
 		if err != nil {
 			return nil, fmt.Errorf("failed to reset http client: %w", err)
 		}
@@ -149,7 +165,7 @@ func (doh *dnsOverHTTPS) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.
 
 	if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 		// If the request failed anyway, make sure we don't use this client.
-		_, resErr := doh.resetClient(ctx, err)
+		_, resErr := doh.resetClientIfSame(ctx, client, err)
 
 		return nil, fmt.Errorf("%w (resErr:%v)", err, resErr)
 	}
@@ -229,9 +245,12 @@ func (doh *dnsOverHTTPS) exchangeHTTPS(ctx context.Context, client *http.Client,
 	}
 	defer httpResp.Body.Close()
 
-	body, err := io.ReadAll(httpResp.Body)
+	body, err := io.ReadAll(io.LimitReader(httpResp.Body, MaxMsgSize+1))
 	if err != nil {
 		return nil, fmt.Errorf("reading %s: %w", doh.url, err)
+	}
+	if len(body) > MaxMsgSize {
+		return nil, fmt.Errorf("response from %s exceeds max DNS message size %d", doh.url, MaxMsgSize)
 	}
 
 	if httpResp.StatusCode != http.StatusOK {
@@ -286,12 +305,16 @@ func (doh *dnsOverHTTPS) shouldRetry(err error) (ok bool) {
 	return false
 }
 
-// resetClient triggers re-creation of the *http.Client that is used by this
-// upstream.  This method accepts the error that caused resetting client as
-// depending on the error we may also reset the QUIC config.
-func (doh *dnsOverHTTPS) resetClient(ctx context.Context, resetErr error) (client *http.Client, err error) {
+// resetClientIfSame re-creates the shared *http.Client only if doh.client is
+// still failedClient, preventing a burst of concurrent failures on the same
+// stale socket from tearing down and re-creating a freshly swapped client.
+func (doh *dnsOverHTTPS) resetClientIfSame(ctx context.Context, failedClient *http.Client, resetErr error) (client *http.Client, err error) {
 	doh.clientMu.Lock()
 	defer doh.clientMu.Unlock()
+
+	if doh.client != nil && failedClient != nil && doh.client != failedClient {
+		return doh.client, nil
+	}
 
 	if errors.Is(resetErr, quic.Err0RTTRejected) {
 		// Reset the TokenStore only if 0-RTT was rejected.
@@ -392,6 +415,9 @@ func (doh *dnsOverHTTPS) createTransport(ctx context.Context) (t http.RoundTripp
 			defer cancel()
 			return doh.dialer.DialContext(ctx, network, addr)
 		},
+		MaxConnsPerHost:     maxDoHConnsPerHost,
+		MaxIdleConns:        maxDoHIdleConns,
+		MaxIdleConnsPerHost: maxDoHIdleConnsPerHost,
 		IdleConnTimeout:     transportDefaultIdleConnTimeout,
 		TLSHandshakeTimeout: dialTimeout,
 	}
@@ -440,9 +466,12 @@ func (doh *dnsOverHTTPS) createTransport(ctx context.Context) (t http.RoundTripp
 	// only be used when negotiated on the TLS level.
 	transport.ForceAttemptHTTP2 = true
 
-	// Enable HTTP/2 pings on idle connections.
+	// Keep 0 Hz idle battery discipline (SendPingTimeout: 0 so idle H2 sockets
+	// never wake the radio every 30s) while bounding concurrent streams and
+	// stalled writes.
 	transport.HTTP2 = &http.HTTP2Config{
-		SendPingTimeout: transportDefaultSendPingTimeout,
+		StrictMaxConcurrentRequests: true,
+		WriteByteTimeout:            dialTimeout,
 	}
 
 	return transport, nil

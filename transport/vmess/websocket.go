@@ -354,6 +354,12 @@ func streamWebsocketConn(ctx context.Context, conn net.Conn, c *WebsocketConfig,
 
 	if c.TLS {
 		probestage.Mark(ctx, probestage.TLSHandshake)
+		var wsTLSStart time.Time
+		trackTLS := probestage.FromContext(ctx) != nil
+		if trackTLS {
+			wsTLSStart = time.Now()
+			probestage.BeginTLS(ctx)
+		}
 		uri.Scheme = "wss"
 		config := c.TLSConfig
 		if config == nil { // The config cannot be nil
@@ -368,13 +374,22 @@ func streamWebsocketConn(ctx context.Context, conn net.Conn, c *WebsocketConfig,
 			tlsConfig := tlsC.UConfig(config)
 			err = c.ECHConfig.ClientHandleUTLS(ctx, tlsConfig)
 			if err != nil {
+				if trackTLS {
+					probestage.EndTLS(ctx, time.Since(wsTLSStart))
+				}
 				return nil, err
 			}
 			tlsConn := tlsC.UClient(conn, tlsConfig, clientFingerprint)
 			if err = tlsC.BuildWebsocketHandshakeState(tlsConn, tlsConfig); err != nil {
+				if trackTLS {
+					probestage.EndTLS(ctx, time.Since(wsTLSStart))
+				}
 				return nil, fmt.Errorf("parse url %s error: %w", c.Path, err)
 			}
 			err = tlsConn.HandshakeContext(ctx)
+			if trackTLS {
+				probestage.EndTLS(ctx, time.Since(wsTLSStart))
+			}
 			if err != nil {
 				return nil, err
 			}
@@ -382,10 +397,16 @@ func streamWebsocketConn(ctx context.Context, conn net.Conn, c *WebsocketConfig,
 		} else {
 			err = c.ECHConfig.ClientHandle(ctx, config)
 			if err != nil {
+				if trackTLS {
+					probestage.EndTLS(ctx, time.Since(wsTLSStart))
+				}
 				return nil, err
 			}
 			tlsConn := tls.Client(conn, config)
 			err = tlsConn.HandshakeContext(ctx)
+			if trackTLS {
+				probestage.EndTLS(ctx, time.Since(wsTLSStart))
+			}
 			if err != nil {
 				return nil, err
 			}

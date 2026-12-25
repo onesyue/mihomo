@@ -8,16 +8,21 @@ import (
 	"errors"
 	"io"
 	"math/rand/v2"
+	"net"
 	"regexp"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/metacubex/http"
 	"github.com/metacubex/mihomo/adapter/outboundgroup"
 	"github.com/metacubex/mihomo/adapter/provider"
+	"github.com/metacubex/mihomo/common/probestage"
 	"github.com/metacubex/mihomo/common/utils"
+	"github.com/metacubex/mihomo/component/resolver"
 	C "github.com/metacubex/mihomo/constant"
 	P "github.com/metacubex/mihomo/constant/provider"
+	"github.com/metacubex/mihomo/dns"
 )
 
 const maxAttempts = 3
@@ -71,6 +76,21 @@ type Result struct {
 	Eligible           int            `json:"eligible"`
 	Unattempted        int            `json:"unattempted"`
 	ProtocolAttempts   map[string]int `json:"protocol_attempts"`
+	DNSMS              *int64         `json:"dns_ms,omitempty"`
+	ConnectMS          *int64         `json:"connect_ms,omitempty"`
+	TLSMS              *int64         `json:"tls_ms,omitempty"`
+	TTFBMS             *int64         `json:"ttfb_ms,omitempty"`
+	TotalMS            *int64         `json:"total_ms,omitempty"`
+	FailureStage       string         `json:"failure_stage,omitempty"`
+}
+
+func (r *Result) applyWaterfall(wf probestage.Waterfall, failureStage string) {
+	r.DNSMS = wf.DNSMS
+	r.ConnectMS = wf.ConnectMS
+	r.TLSMS = wf.TLSMS
+	r.TTFBMS = wf.TTFBMS
+	r.TotalMS = wf.TotalMS
+	r.FailureStage = failureStage
 }
 
 // Engine uses the current native configuration, not client-supplied completeness.
@@ -241,6 +261,8 @@ func (e *Engine) Probe(parent context.Context, request Request) Result {
 	attemptedProxies := make(map[C.Proxy]bool, maxAttempts)
 	currentKey := routeKey{request.Current.Group, request.Current.Selection}
 	currentProxy := scope.routes[currentKey]
+	var lastWaterfall probestage.Waterfall
+	var lastFailureStage string
 	for _, candidate := range request.Candidates {
 		key := routeKey{candidate.Group, candidate.Node}
 		if key == currentKey || seenRoutes[key] {
@@ -267,6 +289,7 @@ func (e *Engine) Probe(parent context.Context, request Request) Result {
 			return result
 		}
 		probeCtx, stop := context.WithTimeout(ctx, e.probeTimeout)
+		probeCtx, stages := probestage.New(probeCtx)
 		_, probeErr := proxy.URLTest(probeCtx, e.target, utils.IntRanges[uint16]{utils.NewRange(uint16(204), uint16(204))})
 		probeCancelled := episodeExpired(probeCtx, stop)
 		stop()
@@ -283,9 +306,12 @@ func (e *Engine) Probe(parent context.Context, request Request) Result {
 			result.Status = "stale"
 			return result
 		}
-		if probeErr != nil || probeCancelled || !proxy.AliveForTestUrl(e.target) {
+		alive := proxy.AliveForTestUrl(e.target)
+		if probeErr != nil || probeCancelled || !alive {
 			failures[family]++
 			result.Failed++
+			lastWaterfall = stages.Waterfall()
+			lastFailureStage = classifyRecoveryFailure(stages, probeErr, !alive)
 			continue
 		}
 		// Untested nodes default to alive. Admit ONLY this episode's attempted
@@ -317,6 +343,7 @@ func (e *Engine) Probe(parent context.Context, request Request) Result {
 		if candidate.OuterGroup != nil {
 			result.Route = append(result.Route, Selection{Group: *candidate.OuterGroup, Selection: candidate.Group})
 		}
+		result.applyWaterfall(stages.Waterfall(), "")
 		return result
 	}
 	if episodeExpired(ctx, cancel) {
@@ -335,7 +362,53 @@ func (e *Engine) Probe(parent context.Context, request Request) Result {
 	if result.Failed == result.Eligible && result.Unattempted == 0 {
 		result.Status, result.CheckedThisEpisode = "exhausted", true
 	}
+	result.applyWaterfall(lastWaterfall, lastFailureStage)
 	return result
+}
+
+func classifyRecoveryFailure(stages *probestage.Trace, err error, statusFailed bool) string {
+	stage := "unknown"
+	if stages != nil {
+		stage = stages.FailureStage()
+	}
+	if (stage == "unknown" || stage == "tcp_connect") && isRecoveryDNSFailure(err) {
+		return "dns"
+	}
+	if stage != "unknown" {
+		return stage
+	}
+	if stages == nil || !stages.HasWaterfall() {
+		return ""
+	}
+	wf := stages.Waterfall()
+	switch wf.LastPhase {
+	case probestage.WaterfallTTFB:
+		return "target_response"
+	case probestage.WaterfallTLS:
+		return "tls_handshake"
+	case probestage.WaterfallConnect:
+		return "tcp_connect"
+	case probestage.WaterfallDNS:
+		return "dns"
+	}
+	if statusFailed && err == nil {
+		return "target_response"
+	}
+	return "unknown"
+}
+
+func isRecoveryDNSFailure(err error) bool {
+	if err == nil {
+		return false
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return true
+	}
+	if errors.Is(err, resolver.ErrIPNotFound) || errors.Is(err, dns.ErrAllRequestsFailed) {
+		return true
+	}
+	return strings.Contains(err.Error(), dns.ErrAllRequestsFailed.Error())
 }
 
 func episodeExpired(ctx context.Context, cancel context.CancelFunc) bool {

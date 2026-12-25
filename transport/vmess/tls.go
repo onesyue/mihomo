@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"net"
+	"time"
 
+	"github.com/metacubex/mihomo/common/probestage"
 	"github.com/metacubex/mihomo/component/ca"
 	"github.com/metacubex/mihomo/component/ech"
 	tlsC "github.com/metacubex/mihomo/component/tls"
@@ -49,6 +51,13 @@ func (cfg *TLSConfig) ToStdConfig() (*tls.Config, error) {
 }
 
 func StreamTLSConn(ctx context.Context, conn net.Conn, cfg *TLSConfig) (net.Conn, error) {
+	if probestage.FromContext(ctx) != nil {
+		tlsStart := time.Now()
+		probestage.BeginTLS(ctx)
+		defer func() {
+			probestage.EndTLS(ctx, time.Since(tlsStart))
+		}()
+	}
 	if cfg.ShadowTLS != nil {
 		alpn := cfg.NextProtos
 		if alpn == nil {

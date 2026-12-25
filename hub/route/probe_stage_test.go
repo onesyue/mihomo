@@ -2,6 +2,7 @@ package route
 
 import (
 	"context"
+	"encoding/json"
 	"github.com/metacubex/http"
 	"github.com/metacubex/http/httptest"
 	"net"
@@ -72,6 +73,15 @@ func TestVLESSProbeFailureStages(t *testing.T) {
 				want = ""
 				if w.Code != 200 {
 					t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+				}
+				var payload map[string]any
+				if err := json.Unmarshal(w.Body.Bytes(), &payload); err != nil {
+					t.Fatal(err)
+				}
+				for _, k := range []string{"delay", "dns_ms", "connect_ms", "tls_ms", "ttfb_ms", "total_ms"} {
+					if _, ok := payload[k]; !ok {
+						t.Fatalf("expected additive key %q in 200 delay response: %v", k, payload)
+					}
 				}
 			}
 			if got := w.Header().Get("X-Yue-Probe-Failure-Stage"); got != want {
