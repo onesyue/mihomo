@@ -4,18 +4,18 @@
   "upstream": "https://github.com/quic-go/quic-go",
   "upstream_commit": "aa265c3fc6489e3bfa8071b333be95e0e887a51d",
   "upstream_tag": "v0.65.0",
-  "maintenance_repository": "",
-  "maintenance_tag": "unreleased-v0.65.0-lane-eu-yl2",
-  "maintenance_tag_object": "",
-  "source_commit": "aa265c3fc6489e3bfa8071b333be95e0e887a51d",
+  "maintenance_repository": "https://github.com/onesyue/quic-go",
+  "maintenance_tag": "v0.65.1-yue.7",
+  "maintenance_tag_object": "d0829d10ec44425ac525752b9d3992b568576371",
+  "source_commit": "91dee2c90cf8bc8b9f16dd2ba910ba723a3cd6eb",
   "signing_primary_fingerprint": "D9D3C6E59E7465BD07C2177142239A996FDA9F55",
   "upstream_fix": "https://github.com/quic-go/quic-go/releases/tag/v0.65.0",
   "export_paths": [
     "."
   ],
   "export_tar_sha256": "",
-  "file_count": 519,
-  "file_set_sha256": "6e85d8373b5f04bfac556163de59aebdc878a338c0945abb95b4970e2dbe857b",
+  "file_count": 527,
+  "file_set_sha256": "d29c3a4f2d5349d9116268f82d22b2e7c70e00e0cfcabbda1e007967552a55a8",
   "digest_format": "SHA256 of sorted UTF-8 lines: file-sha256 + two spaces + module-relative POSIX path + LF",
-  "reason": "Vendored quic-go v0.65.0 (aa265c3fc6489e3bfa8071b333be95e0e887a51d, tag v0.65.0, 2026-11-03). Not v0.67.0 and not an apernet module tag. The module path is github.com/metacubex/quic-go. Local compatibility on top of that commit, identified by file_set_sha256 because no maintenance tag is published: metacubex/tls and metacubex/http imports, public congestion and monotime re-exports, OnCongestionEventEx for BBR, DisablePathManager (same-IP keeps BBR, cross-IP resets in place), client RebindLocalTransport that preserves congestion when requested, ConfigurePacketConnBuffers, SetRemoteAddr, Config, UnansweredAckElicitingDuration, HTTP/3 StreamDispatcher, HTTPStream() *Stream, and MaxDatagramFrameSize. GSO send batches are capped at 12 packets. The 20 KiB large buffer stays under 24 KiB. The Linux read batch stays 8. The rejected 32-packet/44 KiB burst is not applied."
+  "reason": "Vendored quic-go v0.65.0 (aa265c3fc6489e3bfa8071b333be95e0e887a51d, tag v0.65.0) rewritten onto github.com/metacubex/quic-go with onesyue/quic-go v0.65.1-yue.7 (91dee2c90cf8bc8b9f16dd2ba910ba723a3cd6eb) data-plane parity: #6517 O(1) sentPacketHistory.Remove, #6157/#6223/#6456 sendQueueBlocked post-block WouldBlock recheck with deadlineSendImmediately pacing wake, reset-stream buffered write completion, and incomingStreamsMap maxStream RLock snapshot, reuseCongestionInfo (maxRetainedCongestionInfo = 256), SetMaxDatagramSize and SetCongestionControlFactory under congestionMutex, POSIX transient socket error resilience (ENOBUFS/ENOMEM/EAGAIN/EINTR 1ms..64ms transientReadBackoff, transientWriteDrops, and ReadBatch error message slice reset), maxBurstSizePackets = 12, and sendQueueCapacity = 32, while preserving metacubex/tls and metacubex/http imports, RebindLocalTransport, DisablePathManager, an 8-packet Linux read batch, and a 20 KiB GSO buffer capped at 12 packets."
 }

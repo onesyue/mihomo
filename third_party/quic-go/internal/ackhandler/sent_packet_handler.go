@@ -116,10 +116,13 @@ type sentPacketHandler struct {
 
 	bytesInFlight protocol.ByteCount
 
-	ccMu       sync.RWMutex
-	congestion congestion.SendAlgorithmWithDebugInfos
-	rttStats   *utils.RTTStats
-	connStats  *utils.ConnectionStats
+	congestion         congestion.SendAlgorithmWithDebugInfos
+	congestionMutex    sync.RWMutex
+	congestionFactory  func(initialMaxDatagramSize pubcc.ByteCount) pubcc.CongestionControl
+	externalCongestion pubcc.CongestionControl
+	maxDatagramSize    protocol.ByteCount
+	rttStats           *utils.RTTStats
+	connStats          *utils.ConnectionStats
 
 	// The number of times a PTO has been sent without receiving an ack.
 	ptoCount uint32
@@ -167,6 +170,7 @@ func NewSentPacketHandler(
 	)
 
 	h := &sentPacketHandler{
+		maxDatagramSize:                initialMaxDatagramSize,
 		peerCompletedAddressValidation: pers == protocol.PerspectiveServer,
 		peerAddressValidated:           pers == protocol.PerspectiveClient || clientAddressValidated,
 		pns:                            newPacketNumberGenerator(initialPN, skipPacketInitialPeriod, skipPacketMaxPeriod),
@@ -476,6 +480,11 @@ func (h *sentPacketHandler) ReceivedAck(ack *wire.AckFrame, encLevel protocol.En
 		}
 	}
 
+	// The extended congestion event only reports what this ACK acknowledged and
+	// what it declared lost.
+	h.ackedPacketsInfo = h.ackedPacketsInfo[:0]
+	h.lostPacketsInfo = h.lostPacketsInfo[:0]
+
 	// Detect spurious losses even if no outstanding packets were newly acknowledged.
 	var spuriousLosses []protocol.PacketNumber
 	var timeThresholdIncreased bool
@@ -520,10 +529,11 @@ func (h *sentPacketHandler) ReceivedAck(ack *wire.AckFrame, encLevel protocol.En
 		if cex, ok := h.getCongestionControl().(congestionEventEx); ok && len(h.lostPacketsInfo) != 0 {
 			cex.OnCongestionEventEx(priorInFlight, rcvTime, nil, h.lostPacketsInfo)
 		}
+		h.ackedPacketsInfo = reuseCongestionInfo(h.ackedPacketsInfo)
+		h.lostPacketsInfo = reuseCongestionInfo(h.lostPacketsInfo)
 		return false, nil
 	}
 
-	h.ackedPacketsInfo = h.ackedPacketsInfo[:0]
 	var acked1RTTPacket bool
 	for _, p := range ackedPackets {
 		if p.includedInBytesInFlight {
@@ -552,6 +562,11 @@ func (h *sentPacketHandler) ReceivedAck(ack *wire.AckFrame, encLevel protocol.En
 	ackedPackets = nil    //nolint:ineffassign // This is just to be on the safe side.
 	clear(h.ackedPackets) // make sure the memory is released
 	h.ackedPackets = h.ackedPackets[:0]
+	// Keep the backing arrays for the next ACK unless a burst grew one beyond
+	// maxRetainedCongestionInfo, avoiding per-ACK slice re-growth while still
+	// releasing oversized temporary bursts.
+	h.ackedPacketsInfo = reuseCongestionInfo(h.ackedPacketsInfo)
+	h.lostPacketsInfo = reuseCongestionInfo(h.lostPacketsInfo)
 
 	// Reset the pto_count unless the client is unsure if the server has validated the client's address.
 	if h.peerCompletedAddressValidation {
@@ -1177,7 +1192,15 @@ func (h *sentPacketHandler) TimeUntilSend() monotime.Time {
 }
 
 func (h *sentPacketHandler) SetMaxDatagramSize(s protocol.ByteCount) {
-	h.getCongestionControl().SetMaxDatagramSize(s)
+	// SetCongestionControlFactory seeds a new controller from maxDatagramSize
+	// and may run off the run loop (e.g. Hysteria auth handler). Publishing
+	// the size and picking the controller under congestionMutex guarantees the
+	// installed controller always observes the latest datagram size.
+	h.congestionMutex.Lock()
+	h.maxDatagramSize = s
+	cc := h.congestion
+	h.congestionMutex.Unlock()
+	cc.SetMaxDatagramSize(s)
 }
 
 func (h *sentPacketHandler) isAmplificationLimited() bool {
@@ -1284,25 +1307,36 @@ func (h *sentPacketHandler) MigratedPath(now monotime.Time, initialMaxDatagramSi
 	for pn := range h.hist.PathProbes() {
 		h.hist.RemovePathProbe(pn)
 	}
-	h.ccMu.Lock()
-	switch cc := h.congestion.(type) {
-	case *ccAdapter, *ccAdapterEx:
-		// Cross-IP migration resets BBR in place. Do not swap it for Reno.
-		cc.SetMaxDatagramSize(initialMaxDatagramSize)
-		cc.OnRetransmissionTimeout(true)
-	default:
-		h.congestion = congestion.NewCubicSender(
-			congestion.DefaultClock{},
-			h.rttStats,
-			h.connStats,
-			initialMaxDatagramSize,
-			true, // use Reno
-			h.qlogger,
-		)
-	}
-	h.ccMu.Unlock()
+	h.resetCongestionForMigration(initialMaxDatagramSize)
 	h.qlogRecoveryParametersSet(true)
 	h.setLossDetectionTimer(now)
+}
+
+func (h *sentPacketHandler) resetCongestionForMigration(initialMaxDatagramSize protocol.ByteCount) {
+	h.congestionMutex.Lock()
+	defer h.congestionMutex.Unlock()
+	h.maxDatagramSize = initialMaxDatagramSize
+	if factory := h.congestionFactory; factory != nil {
+		if cc := factory(pubcc.ByteCount(initialMaxDatagramSize)); cc != nil {
+			h.installCongestionControlLocked(cc)
+			return
+		}
+	}
+	if cc := h.externalCongestion; cc != nil {
+		// Cross-IP migration resets BBR in place when no factory was supplied.
+		cc.SetMaxDatagramSize(pubcc.ByteCount(initialMaxDatagramSize))
+		cc.OnRetransmissionTimeout(true)
+		h.installCongestionControlLocked(cc)
+		return
+	}
+	h.congestion = congestion.NewCubicSender(
+		congestion.DefaultClock{},
+		h.rttStats,
+		h.connStats,
+		initialMaxDatagramSize,
+		true, // use Reno
+		h.qlogger,
+	)
 }
 
 // congestionEventEx is implemented by the extended congestion adapter.
@@ -1312,21 +1346,52 @@ type congestionEventEx interface {
 }
 
 func (h *sentPacketHandler) getCongestionControl() congestion.SendAlgorithmWithDebugInfos {
-	h.ccMu.RLock()
+	h.congestionMutex.RLock()
 	cc := h.congestion
-	h.ccMu.RUnlock()
+	h.congestionMutex.RUnlock()
 	return cc
 }
 
 // SetCongestionControl installs an application congestion controller.
 // The controller is called from the connection run loop.
 func (h *sentPacketHandler) SetCongestionControl(cc pubcc.CongestionControl) {
-	h.ccMu.Lock()
-	defer h.ccMu.Unlock()
+	h.congestionMutex.Lock()
+	defer h.congestionMutex.Unlock()
+	h.installCongestionControlLocked(cc)
+}
+
+// SetCongestionControlFactory installs a controller built by factory and keeps
+// the factory so the same algorithm can be rebuilt, in its initial state, after
+// a path migration.
+func (h *sentPacketHandler) SetCongestionControlFactory(factory func(initialMaxDatagramSize pubcc.ByteCount) pubcc.CongestionControl) {
+	h.congestionMutex.Lock()
+	defer h.congestionMutex.Unlock()
+	h.congestionFactory = factory
+	if factory == nil {
+		return
+	}
+	if cc := factory(pubcc.ByteCount(h.maxDatagramSize)); cc != nil {
+		h.installCongestionControlLocked(cc)
+	}
+}
+
+func (h *sentPacketHandler) installCongestionControlLocked(cc pubcc.CongestionControl) {
+	h.externalCongestion = cc
 	cc.SetRTTStatsProvider(h.rttStats)
 	if ccEx, ok := cc.(pubcc.CongestionControlEx); ok {
 		h.congestion = &ccAdapterEx{CC: ccEx}
 		return
 	}
 	h.congestion = &ccAdapter{CC: cc}
+}
+
+// maxRetainedCongestionInfo bounds the per-connection capacity kept between
+// ACKs (16 bytes per entry: 4 KiB at most).
+const maxRetainedCongestionInfo = 256
+
+func reuseCongestionInfo[T any](s []T) []T {
+	if cap(s) > maxRetainedCongestionInfo {
+		return nil
+	}
+	return s[:0]
 }

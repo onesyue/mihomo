@@ -8,7 +8,7 @@ import (
 	"github.com/metacubex/quic-go/internal/protocol"
 )
 
-const maxBurstSizePackets = 10
+const maxBurstSizePackets = 12
 
 // minPacingDelay is the minimum duration that is used for packet pacing
 // If the packet packing frequency is higher, multiple packets might be sent at once.

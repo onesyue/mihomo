@@ -217,7 +217,8 @@ type Conn struct {
 	versionNegotiated   bool
 	receivedFirstPacket bool
 
-	blocked blockMode
+	blocked          blockMode
+	sendQueueBlocked bool
 
 	// the minimum of the max_idle_timeout values advertised by both endpoints
 	idleTimeout  time.Duration
@@ -766,6 +767,7 @@ runLoop:
 		}
 
 		c.blocked = blockModeNone // sending might set it back to true if we're congestion limited
+		c.sendQueueBlocked = false
 		if err := c.triggerSending(now); err != nil {
 			c.setCloseError(&closeError{err: err})
 			break runLoop
@@ -778,6 +780,11 @@ runLoop:
 			c.blocked = blockModeHardBlocked
 		} else {
 			sendQueueAvailable = nil
+			if c.sendQueueBlocked {
+				// triggerSending exited early because the send queue was full, and the send queue
+				// drained at least one slot before WouldBlock was rechecked above.
+				c.pacingDeadline = deadlineSendImmediately
+			}
 		}
 	}
 
@@ -2718,6 +2725,7 @@ func (c *Conn) sendPacketsWithoutGSO(now monotime.Time) error {
 		c.sendQueue.Send(buf, 0, ecn)
 
 		if c.sendQueue.WouldBlock() {
+			c.sendQueueBlocked = true
 			return nil
 		}
 		sendMode := c.sentPacketHandler.SendMode(now)
@@ -2789,6 +2797,7 @@ func (c *Conn) sendPacketsWithGSO(now monotime.Time) error {
 			return nil
 		}
 		if c.sendQueue.WouldBlock() {
+			c.sendQueueBlocked = true
 			return nil
 		}
 

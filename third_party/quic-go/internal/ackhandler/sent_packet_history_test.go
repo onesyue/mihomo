@@ -349,3 +349,35 @@ func TestSentPacketHistoryDifference(t *testing.T) {
 	require.Equal(t, protocol.PacketNumber(3), hist.Difference(7, 2)) // 4 and 5 were skipped
 	require.Equal(t, protocol.PacketNumber(5), hist.Difference(9, 1)) // 4, 5 and 8 were skipped
 }
+
+func TestSentPacketHistoryRemoveWhileOldestUnacked(t *testing.T) {
+	hist := newSentPacketHistory()
+	const total = 20000
+
+	hist.SentPacket(0, ackElicitingPacket())
+	hist.SkippedPacket(1)
+	hist.SkippedPacket(2)
+	for pn := protocol.PacketNumber(3); pn <= total; pn++ {
+		hist.SentPacket(pn, ackElicitingPacket())
+	}
+	require.Equal(t, protocol.PacketNumber(0), hist.FirstPacketNumber())
+	require.Equal(t, total-1, hist.NumOutstanding())
+
+	// Removing all newer packets while packet 0 stays unacknowledged must not
+	// advance FirstPacketNumber or leave nil entries at index 0, and must run
+	// in O(1) per removal rather than scanning backward across nil slots.
+	for pn := protocol.PacketNumber(3); pn <= total; pn++ {
+		require.NoError(t, hist.Remove(pn))
+	}
+	require.Equal(t, protocol.PacketNumber(0), hist.FirstPacketNumber())
+	require.Equal(t, 1, hist.NumOutstanding())
+	require.Equal(t, []protocol.PacketNumber{0}, hist.getPacketNumbers())
+
+	// Once packet 0 is acknowledged, cleanupStart must sweep all trailing nil
+	// slots (including skipped packet holes) in one pass.
+	require.NoError(t, hist.Remove(0))
+	require.Equal(t, protocol.InvalidPacketNumber, hist.FirstPacketNumber())
+	require.Zero(t, hist.Len())
+	require.Zero(t, hist.NumOutstanding())
+	require.False(t, hist.HasOutstandingPackets())
+}

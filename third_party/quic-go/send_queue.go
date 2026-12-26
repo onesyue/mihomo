@@ -1,10 +1,19 @@
 package quic
 
 import (
+	"errors"
 	"net"
+	"sync/atomic"
 
 	"github.com/metacubex/quic-go/internal/protocol"
 )
+
+// transientWriteDrops counts packets dropped because the kernel reported
+// transient send-path pressure.
+var transientWriteDrops atomic.Uint64
+
+// TransientWriteDrops returns the process-wide number of transient send drops.
+func TransientWriteDrops() uint64 { return transientWriteDrops.Load() }
 
 type sender interface {
 	Send(p *packetBuffer, gsoSize uint16, ecn protocol.ECN)
@@ -31,7 +40,7 @@ type sendQueue struct {
 
 var _ sender = &sendQueue{}
 
-const sendQueueCapacity = 8
+const sendQueueCapacity = 32
 
 func newSendQueue(conn sendConn) sender {
 	return &sendQueue{
@@ -92,7 +101,13 @@ func (h *sendQueue) Run() error {
 				// 1. Checking for "datagram too large" message from the kernel, as such,
 				// 2. Path MTU discovery,and
 				// 3. Eventual detection of loss PingFrame.
-				if !isSendMsgSizeErr(err) {
+				var tooLarge *DatagramTooLargeError
+				if isTransientWriteError(err) {
+					// ENOBUFS / EAGAIN / EINTR / ENOMEM are recoverable packet
+					// loss. QUIC retransmits; killing the connection here would
+					// turn kernel pressure into a user-visible disconnect.
+					transientWriteDrops.Add(1)
+				} else if !isSendMsgSizeErr(err) && !errors.As(err, &tooLarge) {
 					return err
 				}
 			}

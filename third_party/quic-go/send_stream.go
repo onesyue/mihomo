@@ -322,15 +322,15 @@ func (s *SendStream) write(p []byte, limiter func(int) int) (bool /* is newly co
 		s.mutex.Lock()
 	}
 
-	if bytesWritten == len(p) {
-		return false, bytesWritten, nil
+	if s.resetErr != nil {
+		s.cancellationFlagged = true
+		return s.isNewlyCompleted(), bytesWritten, s.resetErr
 	}
 	if s.shutdownErr != nil {
 		return false, bytesWritten, s.shutdownErr
 	}
-	if s.resetErr != nil {
-		s.cancellationFlagged = true
-		return s.isNewlyCompleted(), bytesWritten, s.resetErr
+	if bytesWritten == len(p) {
+		return false, bytesWritten, nil
 	}
 	if s.writeLimited {
 		return false, bytesWritten, ErrWriteLimitReached

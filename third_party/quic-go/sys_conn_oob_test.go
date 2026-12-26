@@ -340,3 +340,59 @@ func TestSysConnSendGSO(t *testing.T) {
 	// Check that the first control message is the OOB control message.
 	require.Equal(t, expected, oobMsg[:len(expected)])
 }
+
+type scriptedBatchConn struct {
+	t       *testing.T
+	results []scriptedBatch
+	calls   int
+}
+
+type scriptedBatch struct {
+	payloads []string
+	err      error
+}
+
+func (c *scriptedBatchConn) ReadBatch(ms []ipv4.Message, _ int) (int, error) {
+	require.Less(c.t, c.calls, len(c.results), "unexpected extra ReadBatch call")
+	r := c.results[c.calls]
+	c.calls++
+	if r.err != nil {
+		return 0, r.err
+	}
+	for i, payload := range r.payloads {
+		ms[i].N = copy(ms[i].Buffers[0], payload)
+		ms[i].NN = 0
+		ms[i].Addr = &net.UDPAddr{IP: net.IPv4(192, 0, 2, byte(c.calls)), Port: 443}
+	}
+	return len(r.payloads), nil
+}
+
+func TestReadPacketAfterReadBatchErrorReadsFreshBatch(t *testing.T) {
+	first := make([]string, batchSize)
+	for i := range first {
+		first[i] = fmt.Sprintf("first-%d", i)
+	}
+	bc := &scriptedBatchConn{t: t, results: []scriptedBatch{
+		{payloads: first},
+		{err: unix.ENOBUFS},
+		{payloads: []string{"second-0"}},
+	}}
+	udpConn := newUDPConnLocalhost(t)
+	oobConn, err := newConn(udpConn, true)
+	require.NoError(t, err)
+	oobConn.batchConn = bc
+
+	for _, want := range first {
+		p, err := oobConn.ReadPacket()
+		require.NoError(t, err)
+		require.Equal(t, want, string(p.data))
+	}
+	_, err = oobConn.ReadPacket()
+	require.ErrorIs(t, err, unix.ENOBUFS)
+
+	p, err := oobConn.ReadPacket()
+	require.NoError(t, err)
+	require.Equal(t, "second-0", string(p.data), "stale message re-delivered after a read error")
+	require.Equal(t, "192.0.2.3:443", p.remoteAddr.String())
+	require.Equal(t, 3, bc.calls)
+}

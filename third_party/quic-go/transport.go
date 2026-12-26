@@ -3,9 +3,9 @@ package quic
 import (
 	"context"
 	"crypto/rand"
-	"github.com/metacubex/tls"
 	"errors"
 	"fmt"
+	"github.com/metacubex/tls"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -166,7 +166,25 @@ type Transport struct {
 	readingNonQUICPackets atomic.Bool
 	nonQUICPackets        chan receivedPacket
 
+	// sleep is time.Sleep unless a test replaces it; see transientReadBackoff.
+	sleep func(time.Duration)
+
 	logger utils.Logger
+}
+
+// Bounds of the pause between retries of a transient read error. A socket
+// that keeps failing with ENOMEM/ENOBUFS would otherwise be re-read in a hot
+// loop -- spinning a core on the memory pressure that caused the error.
+const (
+	transientReadBackoffMin = time.Millisecond
+	transientReadBackoffMax = 64 * time.Millisecond
+)
+
+func transientReadBackoff(previous time.Duration) time.Duration {
+	if previous <= 0 {
+		return transientReadBackoffMin
+	}
+	return min(2*previous, transientReadBackoffMax)
 }
 
 // Listen starts listening for incoming QUIC connections.
@@ -527,6 +545,11 @@ func (t *Transport) close(e error) {
 var setBufferWarningOnce sync.Once
 
 func (t *Transport) listen(conn rawConn) {
+	sleep := t.sleep
+	if sleep == nil {
+		sleep = time.Sleep
+	}
+	var backoff time.Duration
 	for {
 		p, err := conn.ReadPacket()
 		//nolint:staticcheck // SA1019 ignore this!
@@ -541,6 +564,8 @@ func (t *Transport) listen(conn rawConn) {
 				return
 			}
 			t.logger.Debugf("Temporary error reading from conn: %w", err)
+			backoff = transientReadBackoff(backoff)
+			sleep(backoff)
 			continue
 		}
 		if err != nil {
@@ -548,9 +573,17 @@ func (t *Transport) listen(conn rawConn) {
 			if isRecvMsgSizeErr(err) {
 				continue
 			}
+			// Transient kernel errors (EAGAIN, ENOBUFS, EINTR, ENOMEM) on high-traffic
+			// UDP sockets must not shut down the Transport — retry with bounded exponential backoff.
+			if isTransientReadError(err) {
+				backoff = transientReadBackoff(backoff)
+				sleep(backoff)
+				continue
+			}
 			t.close(err)
 			return
 		}
+		backoff = 0
 		t.handlePacket(p)
 	}
 }

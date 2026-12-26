@@ -154,6 +154,9 @@ func (c *oobConn) ReadPacket() (receivedPacket, error) {
 
 		n, err := c.batchConn.ReadBatch(c.messages, 0)
 		if n == 0 || err != nil {
+			// Mark the batch as fully consumed so a transient read retry does not
+			// replay stale lengths, addresses, and control messages over fresh buffers.
+			c.messages = c.messages[:0]
 			return receivedPacket{}, err
 		}
 		c.messages = c.messages[:n]
@@ -173,7 +176,10 @@ func (c *oobConn) ReadPacket() (receivedPacket, error) {
 	for len(data) > 0 {
 		hdr, body, remainder, err := unix.ParseOneSocketControlMessage(data)
 		if err != nil {
-			return receivedPacket{}, err
+			// Malformed control message from kernel — skip remaining OOB data
+			// rather than propagating the error to transport.listen() which
+			// would shut down the entire Transport.
+			break
 		}
 		if hdr.Level == unix.IPPROTO_IP {
 			switch hdr.Type {

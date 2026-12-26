@@ -261,6 +261,15 @@ func (c *Conn) SetCongestionControl(cc congestion.CongestionControl) {
 	c.sentPacketHandler.(setter).SetCongestionControl(cc)
 }
 
+// SetCongestionControlFactory installs a factory that builds the connection's
+// congestion controller now and rebuilds it in initial state after migration.
+func (c *Conn) SetCongestionControlFactory(factory func(initialMaxDatagramSize congestion.ByteCount) congestion.CongestionControl) {
+	type setter interface {
+		SetCongestionControlFactory(func(congestion.ByteCount) congestion.CongestionControl)
+	}
+	c.sentPacketHandler.(setter).SetCongestionControlFactory(factory)
+}
+
 // SetRemoteAddr replaces the peer address used for outgoing packets.
 func (c *Conn) SetRemoteAddr(addr net.Addr) {
 	if c == nil || c.conn == nil || addr == nil {
