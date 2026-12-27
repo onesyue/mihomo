@@ -65,13 +65,6 @@ func SetEmbedMode(embed bool) {
 	embedMode = embed
 }
 
-type Traffic struct {
-	Up        int64 `json:"up"`
-	Down      int64 `json:"down"`
-	UpTotal   int64 `json:"upTotal"`
-	DownTotal int64 `json:"downTotal"`
-}
-
 type Memory struct {
 	Inuse   uint64 `json:"inuse"`
 	OSLimit uint64 `json:"oslimit"` // maybe we need it in the future
@@ -435,52 +428,6 @@ func authentication(secret string) func(http.Handler) http.Handler {
 
 func hello(w http.ResponseWriter, r *http.Request) {
 	render.JSON(w, r, render.M{"hello": "mihomo"})
-}
-
-func traffic(w http.ResponseWriter, r *http.Request) {
-	var wsConn net.Conn
-	if r.Header.Get("Upgrade") == "websocket" {
-		var err error
-		wsConn, _, err = wsUpgrade(r, w)
-		if err != nil {
-			return
-		}
-	}
-
-	if wsConn == nil {
-		w.Header().Set("Content-Type", "application/json")
-		render.Status(r, http.StatusOK)
-	}
-
-	tick := time.NewTicker(time.Second)
-	defer tick.Stop()
-	t := statistic.DefaultManager
-	buf := &bytes.Buffer{}
-	var err error
-	for range tick.C {
-		buf.Reset()
-		up, down := t.Now()
-		upTotal, downTotal := t.Total()
-		if err := json.NewEncoder(buf).Encode(Traffic{
-			Up:        up,
-			Down:      down,
-			UpTotal:   upTotal,
-			DownTotal: downTotal,
-		}); err != nil {
-			break
-		}
-
-		if wsConn == nil {
-			_, err = w.Write(buf.Bytes())
-			w.(http.Flusher).Flush()
-		} else {
-			err = wsWriteServerText(wsConn, buf.Bytes())
-		}
-
-		if err != nil {
-			break
-		}
-	}
 }
 
 func memory(w http.ResponseWriter, r *http.Request) {

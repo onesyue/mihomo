@@ -1,12 +1,19 @@
 package route
 
 import (
+	"errors"
+	"net"
+	"net/netip"
+	"net/url"
+	"strconv"
+	"strings"
 	"sync/atomic"
 
 	"github.com/metacubex/chi"
 	"github.com/metacubex/chi/render"
 	"github.com/metacubex/http"
 	"github.com/metacubex/mihomo/component/recoveryprobe"
+	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/tunnel"
 	"github.com/metacubex/mihomo/tunnel/statistic"
 )
@@ -44,6 +51,7 @@ func RegisterYueLinkRoutes(r chi.Router) {
 	r.Post("/yuelink/recovery/quic-dns-reset", postYueLinkQuicDNSReset)
 	r.Post("/yuelink/network/changed", postYueLinkNetworkChanged)
 	r.Get("/yuelink/diagnostics", getYueLinkDiagnostics)
+	r.Get("/yuelink/rules/match", getYueLinkRuleMatch)
 }
 
 type yueLinkDiagnosticsSnapshot struct {
@@ -51,15 +59,232 @@ type yueLinkDiagnosticsSnapshot struct {
 	GroupFastFailovers uint64 `json:"group_fast_failovers"`
 	UploadTotal        int64  `json:"uploadTotal"`
 	DownloadTotal      int64  `json:"downloadTotal"`
+	ProxyUploadTotal   int64  `json:"proxyUploadTotal"`
+	ProxyDownloadTotal int64  `json:"proxyDownloadTotal"`
 }
 
 func getYueLinkDiagnostics(w http.ResponseWriter, r *http.Request) {
 	up, down := statistic.DefaultManager.Total()
+	proxyUp, proxyDown := statistic.DefaultManager.ProxyTotal()
 	render.JSON(w, r, yueLinkDiagnosticsSnapshot{
 		Hy2PortHops:        statistic.Hy2PortHops(),
 		GroupFastFailovers: statistic.GroupFastFailovers(),
 		UploadTotal:        up,
 		DownloadTotal:      down,
+		ProxyUploadTotal:   proxyUp,
+		ProxyDownloadTotal: proxyDown,
+	})
+}
+
+// YueLinkRuleMatchResponse is the JSON payload returned by GET /yuelink/rules/match.
+type YueLinkRuleMatchResponse struct {
+	Host        string   `json:"host"`
+	Network     string   `json:"network"`
+	Port        uint16   `json:"port"`
+	Mode        string   `json:"mode"`
+	RuleType    string   `json:"ruleType"`
+	RulePayload string   `json:"rulePayload"`
+	Adapter     string   `json:"adapter"`
+	Chain       []string `json:"chain"`
+	Leaf        string   `json:"leaf"`
+}
+
+type parsedRuleMatchQuery struct {
+	host    string
+	addr    netip.Addr
+	port    uint16
+	network string
+	netEnum C.NetWork
+}
+
+func parseRuleMatchQuery(rawQuery string) (parsedRuleMatchQuery, error) {
+	var out parsedRuleMatchQuery
+	values, err := url.ParseQuery(rawQuery)
+	if err != nil {
+		return out, errors.New("invalid query string")
+	}
+
+	out.network = "tcp"
+	out.netEnum = C.TCP
+	if netVals, ok := values["network"]; ok {
+		if len(netVals) != 1 {
+			return out, errors.New("invalid network")
+		}
+		switch strings.ToLower(strings.TrimSpace(netVals[0])) {
+		case "tcp":
+			out.network = "tcp"
+			out.netEnum = C.TCP
+		case "udp":
+			out.network = "udp"
+			out.netEnum = C.UDP
+		default:
+			return out, errors.New("invalid network")
+		}
+	}
+
+	out.port = 443
+	hasExplicitPort := false
+	if portVals, ok := values["port"]; ok {
+		if len(portVals) != 1 {
+			return out, errors.New("invalid port")
+		}
+		parsedPort, parseErr := strconv.ParseUint(strings.TrimSpace(portVals[0]), 10, 16)
+		if parseErr != nil || parsedPort == 0 {
+			return out, errors.New("invalid port")
+		}
+		out.port = uint16(parsedPort)
+		hasExplicitPort = true
+	}
+
+	hostVals, ok := values["host"]
+	if !ok || len(hostVals) != 1 {
+		return out, errors.New("missing or invalid host")
+	}
+	rawHost := strings.TrimSpace(hostVals[0])
+	if rawHost == "" || len(rawHost) > 255 {
+		return out, errors.New("invalid host")
+	}
+	for _, ch := range rawHost {
+		if ch <= 0x20 || ch == 0x7f {
+			return out, errors.New("invalid host")
+		}
+	}
+	if strings.ContainsAny(rawHost, "/\\?#@%<>\"'`{}|^") {
+		return out, errors.New("invalid host")
+	}
+
+	var (
+		inlinePort    uint16
+		hasInlinePort bool
+	)
+
+	if ip, ipErr := netip.ParseAddr(rawHost); ipErr == nil {
+		ip = ip.Unmap()
+		out.addr = ip
+		out.host = ip.String()
+	} else if strings.HasPrefix(rawHost, "[") && strings.HasSuffix(rawHost, "]") {
+		inner := rawHost[1 : len(rawHost)-1]
+		ip, bracketErr := netip.ParseAddr(inner)
+		if bracketErr != nil || !ip.Is6() {
+			return out, errors.New("invalid host")
+		}
+		ip = ip.Unmap()
+		out.addr = ip
+		out.host = ip.String()
+	} else if strings.Contains(rawHost, ":") || strings.ContainsAny(rawHost, "[]") {
+		h, p, splitErr := net.SplitHostPort(rawHost)
+		if splitErr != nil || h == "" || p == "" {
+			return out, errors.New("invalid host")
+		}
+		parsedInlinePort, portErr := strconv.ParseUint(p, 10, 16)
+		if portErr != nil || parsedInlinePort == 0 {
+			return out, errors.New("invalid port in host")
+		}
+		inlinePort = uint16(parsedInlinePort)
+		hasInlinePort = true
+
+		if strings.HasPrefix(rawHost, "[") {
+			ip, bracketErr := netip.ParseAddr(h)
+			if bracketErr != nil || !ip.Is6() {
+				return out, errors.New("invalid host")
+			}
+			ip = ip.Unmap()
+			out.addr = ip
+			out.host = ip.String()
+		} else if ip, ipErr := netip.ParseAddr(h); ipErr == nil {
+			ip = ip.Unmap()
+			out.addr = ip
+			out.host = ip.String()
+		} else {
+			domain, domErr := normalizeRuleMatchDomain(h)
+			if domErr != nil {
+				return out, domErr
+			}
+			out.host = domain
+		}
+	} else {
+		domain, domErr := normalizeRuleMatchDomain(rawHost)
+		if domErr != nil {
+			return out, domErr
+		}
+		out.host = domain
+	}
+
+	if !hasExplicitPort && hasInlinePort {
+		out.port = inlinePort
+	}
+	return out, nil
+}
+
+func normalizeRuleMatchDomain(raw string) (string, error) {
+	domain := strings.TrimSuffix(raw, ".")
+	if domain == "" || len(domain) > 253 {
+		return "", errors.New("invalid domain")
+	}
+	if strings.HasPrefix(domain, ".") || strings.HasSuffix(domain, ".") || strings.Contains(domain, "..") {
+		return "", errors.New("invalid domain")
+	}
+	if strings.ContainsAny(domain, ":[]") {
+		return "", errors.New("invalid domain")
+	}
+
+	labels := strings.Split(domain, ".")
+	for _, label := range labels {
+		if len(label) == 0 || len(label) > 63 {
+			return "", errors.New("invalid domain")
+		}
+		if strings.HasPrefix(label, "-") || strings.HasSuffix(label, "-") {
+			return "", errors.New("invalid domain")
+		}
+	}
+
+	// Reject malformed IPv4 literals (e.g. "256.0.0.1", "999.999.999.999") or
+	// bare numeric strings ("12345"): RFC 1123 TLDs cannot be all ASCII digits.
+	lastLabel := labels[len(labels)-1]
+	allDigits := true
+	for i := 0; i < len(lastLabel); i++ {
+		if lastLabel[i] < '0' || lastLabel[i] > '9' {
+			allDigits = false
+			break
+		}
+	}
+	if allDigits {
+		return "", errors.New("invalid domain")
+	}
+
+	return strings.ToLower(domain), nil
+}
+
+func getYueLinkRuleMatch(w http.ResponseWriter, r *http.Request) {
+	parsed, err := parseRuleMatchQuery(r.URL.RawQuery)
+	if err != nil {
+		render.Status(r, http.StatusBadRequest)
+		render.JSON(w, r, newError(err.Error()))
+		return
+	}
+
+	meta := &C.Metadata{
+		NetWork: parsed.netEnum,
+		Type:    C.INNER,
+		DstPort: parsed.port,
+	}
+	if parsed.addr.IsValid() {
+		meta.DstIP = parsed.addr
+	} else {
+		meta.Host = parsed.host
+	}
+
+	res := tunnel.InspectRuleMatch(meta)
+	render.JSON(w, r, YueLinkRuleMatchResponse{
+		Host:        parsed.host,
+		Network:     parsed.network,
+		Port:        parsed.port,
+		Mode:        res.Mode.String(),
+		RuleType:    res.RuleType,
+		RulePayload: res.RulePayload,
+		Adapter:     res.Adapter,
+		Chain:       res.Chain,
+		Leaf:        res.Leaf,
 	})
 }
 

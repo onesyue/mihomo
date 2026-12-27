@@ -55,29 +55,33 @@ func newManager(tickInterval time.Duration) *Manager {
 		tickInterval = defaultStatisticTickInterval
 	}
 	return &Manager{
-		uploadTemp:    atomic.NewInt64(0),
-		downloadTemp:  atomic.NewInt64(0),
-		uploadBlip:    atomic.NewInt64(0),
-		downloadBlip:  atomic.NewInt64(0),
-		uploadTotal:   atomic.NewInt64(0),
-		downloadTotal: atomic.NewInt64(0),
-		pid:           int32(os.Getpid()),
-		wakeCh:        make(chan struct{}, 1),
-		stopCh:        make(chan struct{}),
-		tickInterval:  tickInterval,
+		uploadTemp:         atomic.NewInt64(0),
+		downloadTemp:       atomic.NewInt64(0),
+		uploadBlip:         atomic.NewInt64(0),
+		downloadBlip:       atomic.NewInt64(0),
+		uploadTotal:        atomic.NewInt64(0),
+		downloadTotal:      atomic.NewInt64(0),
+		proxyUploadTotal:   atomic.NewInt64(0),
+		proxyDownloadTotal: atomic.NewInt64(0),
+		pid:                int32(os.Getpid()),
+		wakeCh:             make(chan struct{}, 1),
+		stopCh:             make(chan struct{}),
+		tickInterval:       tickInterval,
 	}
 }
 
 type Manager struct {
-	connections   xsync.Map[string, Tracker]
-	uploadTemp    atomic.Int64
-	downloadTemp  atomic.Int64
-	uploadBlip    atomic.Int64
-	downloadBlip  atomic.Int64
-	uploadTotal   atomic.Int64
-	downloadTotal atomic.Int64
-	pid           int32
-	memory        atomic.Uint64
+	connections        xsync.Map[string, Tracker]
+	uploadTemp         atomic.Int64
+	downloadTemp       atomic.Int64
+	uploadBlip         atomic.Int64
+	downloadBlip       atomic.Int64
+	uploadTotal        atomic.Int64
+	downloadTotal      atomic.Int64
+	proxyUploadTotal   atomic.Int64
+	proxyDownloadTotal atomic.Int64
+	pid                int32
+	memory             atomic.Uint64
 
 	wakeCh       chan struct{}
 	stopCh       chan struct{}
@@ -149,12 +153,30 @@ func (m *Manager) PushDownloaded(size int64) {
 	m.wake()
 }
 
+func (m *Manager) PushProxyUploaded(size int64) {
+	if size <= 0 {
+		return
+	}
+	m.proxyUploadTotal.Add(size)
+}
+
+func (m *Manager) PushProxyDownloaded(size int64) {
+	if size <= 0 {
+		return
+	}
+	m.proxyDownloadTotal.Add(size)
+}
+
 func (m *Manager) Now() (up int64, down int64) {
 	return m.uploadBlip.Load(), m.downloadBlip.Load()
 }
 
 func (m *Manager) Total() (up, down int64) {
 	return m.uploadTotal.Load(), m.downloadTotal.Load()
+}
+
+func (m *Manager) ProxyTotal() (up, down int64) {
+	return m.proxyUploadTotal.Load(), m.proxyDownloadTotal.Load()
 }
 
 func (m *Manager) Memory() uint64 {
@@ -190,9 +212,11 @@ func (m *Manager) ResetStatistic() {
 	m.uploadTemp.Store(0)
 	m.uploadBlip.Store(0)
 	m.uploadTotal.Store(0)
+	m.proxyUploadTotal.Store(0)
 	m.downloadTemp.Store(0)
 	m.downloadBlip.Store(0)
 	m.downloadTotal.Store(0)
+	m.proxyDownloadTotal.Store(0)
 }
 
 func (m *Manager) handle() {
