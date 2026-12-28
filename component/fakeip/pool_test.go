@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"net/netip"
 	"os"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -11,6 +13,7 @@ import (
 
 	"github.com/metacubex/bbolt"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func createPools(options Options) ([]*Pool, string, error) {
@@ -326,4 +329,120 @@ func TestPool_FlushMemoryCache(t *testing.T) {
 	assert.Equal(t, bar, baz)
 	assert.NotEqual(t, bar, next)
 	assert.Equal(t, baz, nero)
+}
+
+func TestPool_ConcurrentLookupLookBackFlushAndStoreState(t *testing.T) {
+	ipnet := netip.MustParsePrefix("198.18.0.0/24")
+
+	memPool, err := New(Options{
+		IPNet: ipnet,
+		Size:  128,
+	})
+	require.NoError(t, err)
+
+	filePool, err := New(Options{
+		IPNet: ipnet,
+		Size:  128,
+	})
+	require.NoError(t, err)
+	tempDBFile, err := os.CreateTemp(t.TempDir(), "fakeip-concurrent-*.db")
+	require.NoError(t, err)
+	require.NoError(t, tempDBFile.Close())
+	db, err := bbolt.Open(tempDBFile.Name(), 0o600, &bbolt.Options{
+		Timeout:      time.Second,
+		NoStatistics: true,
+	})
+	require.NoError(t, err)
+	db.MaxBatchDelay = 100 * time.Microsecond
+	t.Cleanup(func() { _ = db.Close() })
+	filePool.store = newCachefileStore(&cachefile.CacheFile{DB: db}, ipnet)
+
+	runStorm := func(t *testing.T, pool *Pool, workers, iters int) {
+		t.Helper()
+		var wg sync.WaitGroup
+
+		// Workers hammering Lookup + LookBack + Exist.
+		for w := 0; w < workers; w++ {
+			w := w
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for i := 0; i < iters; i++ {
+					host := fmt.Sprintf("Host-%d-%d.Example.COM", w, i%24)
+					ip := pool.Lookup(host)
+					require.True(t, ipnet.Contains(ip))
+					require.NotEqual(t, pool.Gateway(), ip)
+					require.NotEqual(t, pool.Broadcast(), ip)
+
+					if gotHost, ok := pool.LookBack(ip); ok {
+						require.True(t, strings.HasSuffix(gotHost, ".example.com"))
+						require.Equal(t, strings.ToLower(gotHost), gotHost)
+					}
+					_ = pool.Exist(ip)
+				}
+			}()
+		}
+
+		// Concurrent FlushFakeIP worker.
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < iters/4; i++ {
+				require.NoError(t, pool.FlushFakeIP())
+			}
+		}()
+
+		// Concurrent StoreState worker.
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < iters/2; i++ {
+				pool.StoreState()
+			}
+		}()
+
+		wg.Wait()
+
+		// After the flush storm settles, flush once cleanly and verify concurrent
+		// Lookup + LookBack + StoreState maintains strict bidirectional bijection.
+		require.NoError(t, pool.FlushFakeIP())
+		const distinctHosts = 64
+		assigned := make([]netip.Addr, distinctHosts)
+		var verifyWG sync.WaitGroup
+		for i := 0; i < distinctHosts; i++ {
+			i := i
+			verifyWG.Add(1)
+			go func() {
+				defer verifyWG.Done()
+				host := fmt.Sprintf("Verify-%02d.Example.ORG", i)
+				ip := pool.Lookup(host)
+				assigned[i] = ip
+				pool.StoreState()
+				gotHost, ok := pool.LookBack(ip)
+				require.True(t, ok)
+				require.Equal(t, strings.ToLower(host), gotHost)
+			}()
+		}
+		verifyWG.Wait()
+
+		seenIPs := make(map[netip.Addr]string, distinctHosts)
+		for i, ip := range assigned {
+			expectedHost := fmt.Sprintf("verify-%02d.example.org", i)
+			prevHost, dup := seenIPs[ip]
+			require.False(t, dup, "IP %s collided between %s and %s", ip, prevHost, expectedHost)
+			seenIPs[ip] = expectedHost
+
+			require.Equal(t, ip, pool.Lookup(expectedHost))
+			gotHost, ok := pool.LookBack(ip)
+			require.True(t, ok)
+			require.Equal(t, expectedHost, gotHost)
+		}
+	}
+
+	t.Run("memoryStore", func(t *testing.T) {
+		runStorm(t, memPool, 8, 200)
+	})
+	t.Run("cachefileStore", func(t *testing.T) {
+		runStorm(t, filePool, 4, 40)
+	})
 }

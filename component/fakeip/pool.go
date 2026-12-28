@@ -122,6 +122,13 @@ func (p *Pool) get(host string) netip.Addr {
 }
 
 func (p *Pool) FlushFakeIP() error {
+	p.mux.Lock()
+	defer p.mux.Unlock()
+
+	return p.flushFakeIPLocked()
+}
+
+func (p *Pool) flushFakeIPLocked() error {
 	err := p.store.FlushFakeIP()
 	if err == nil {
 		p.cycle = false
@@ -131,6 +138,9 @@ func (p *Pool) FlushFakeIP() error {
 }
 
 func (p *Pool) StoreState() {
+	p.mux.Lock()
+	defer p.mux.Unlock()
+
 	if s, ok := p.store.(*cachefileStore); ok {
 		s.PutByHost(offsetKey, p.offset)
 		if p.cycle {
@@ -149,10 +159,10 @@ func (p *Pool) restoreState() {
 			if p.ipnet.Contains(offset) {
 				p.offset = offset
 			} else {
-				_ = p.FlushFakeIP()
+				_ = p.flushFakeIPLocked()
 			}
 		} else if s.Exist(p.first) {
-			_ = p.FlushFakeIP()
+			_ = p.flushFakeIPLocked()
 		}
 	}
 }

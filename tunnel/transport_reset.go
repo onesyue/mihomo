@@ -63,13 +63,14 @@ func ResetOutboundTransports() {
 }
 
 // ResetOutboundTransportsAndDNS evicts active reusable outbound transports
-// (such as Hysteria2/TUIC QUIC sessions aged across system sleep) and flushes
-// upstream DNS answer caches and idle DNS connections while preserving both
-// Fake-IP mappings and active tracked TCP connections.
+// (such as Hysteria2/TUIC QUIC sessions aged across system sleep), clears
+// upstream DNS answer caches synchronously, and resets idle/in-flight DNS
+// connections asynchronously while preserving both Fake-IP mappings and active
+// tracked TCP connections.
 func ResetOutboundTransportsAndDNS() {
 	ResetOutboundTransports()
 	for _, r := range resolver.UniqueActiveResolvers() {
 		r.ClearCache()
-		r.ResetConnection()
+		go r.ResetConnection()
 	}
 }

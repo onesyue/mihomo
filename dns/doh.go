@@ -67,6 +67,10 @@ type dnsOverHTTPS struct {
 	skipCertVerify bool
 	nameCertVerify string
 	sem            chan struct{}
+
+	// Optional unit-test hooks; nil in production.
+	probeQUICFn func(ctx context.Context, addr string, tlsConfig *tls.Config) error
+	probeTLSFn  func(ctx context.Context, tlsConfig *tls.Config) error
 }
 
 // type check
@@ -640,11 +644,14 @@ func (doh *dnsOverHTTPS) probeH3(
 	probeTLSCfg.VerifyPeerCertificate = nil
 	probeTLSCfg.VerifyConnection = nil
 
+	probeCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
 	// Run probeQUIC and probeTLS in parallel and see which one is faster.
 	chQuic := make(chan error, 1)
 	chTLS := make(chan error, 1)
-	go doh.probeQUIC(ctx, addr, probeTLSCfg, chQuic)
-	go doh.probeTLS(ctx, probeTLSCfg, chTLS)
+	go doh.probeQUIC(probeCtx, addr, probeTLSCfg, chQuic)
+	go doh.probeTLS(probeCtx, probeTLSCfg, chTLS)
 
 	select {
 	case quicErr := <-chQuic:
@@ -654,21 +661,35 @@ func (doh *dnsOverHTTPS) probeH3(
 		}
 
 		// Return immediately, QUIC was faster.
-		return addr, quicErr
+		return addr, nil
 	case tlsErr := <-chTLS:
-		if tlsErr != nil {
-			// Return immediately, TLS failed.
-			log.Debugln("probing TLS: %v", tlsErr)
-			return addr, nil
+		if tlsErr == nil {
+			return "", errors.New("TLS handshake faster than QUIC")
 		}
 
-		return "", errors.New("TLS was faster than QUIC, prefer it")
+		log.Debugln("probing TLS: %v", tlsErr)
+		select {
+		case quicErr := <-chQuic:
+			if quicErr == nil {
+				return addr, nil
+			}
+			return "", quicErr
+		case <-probeCtx.Done():
+			return "", probeCtx.Err()
+		}
+	case <-probeCtx.Done():
+		return "", probeCtx.Err()
 	}
 }
 
 // probeQUIC attempts to establish a QUIC connection to the specified address.
 // We run probeQUIC and probeTLS in parallel and see which one is faster.
 func (doh *dnsOverHTTPS) probeQUIC(ctx context.Context, addr string, tlsConfig *tls.Config, ch chan error) {
+	if doh.probeQUICFn != nil {
+		ch <- doh.probeQUICFn(ctx, addr, tlsConfig)
+		return
+	}
+
 	startTime := time.Now()
 	conn, err := doh.dialQuic(ctx, addr, tlsConfig, doh.getQUICConfig())
 	if err != nil {
@@ -688,6 +709,11 @@ func (doh *dnsOverHTTPS) probeQUIC(ctx context.Context, addr string, tlsConfig *
 // probeTLS attempts to establish a TLS connection to the specified address. We
 // run probeQUIC and probeTLS in parallel and see which one is faster.
 func (doh *dnsOverHTTPS) probeTLS(ctx context.Context, tlsConfig *tls.Config, ch chan error) {
+	if doh.probeTLSFn != nil {
+		ch <- doh.probeTLSFn(ctx, tlsConfig)
+		return
+	}
+
 	startTime := time.Now()
 
 	conn, err := doh.tlsDial(ctx, "tcp", tlsConfig)

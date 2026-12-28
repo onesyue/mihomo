@@ -17,24 +17,32 @@ import (
 	"github.com/samber/lo"
 )
 
+const (
+	initialRemoteFetchTimeout = 2500 * time.Millisecond
+	defaultMinRetryBackoff    = 10 * time.Second
+	defaultMaxRetryBackoff    = 5 * time.Minute
+)
+
 type Parser[V any] func([]byte) (V, error)
 type BundleFile func() (fs.File, error)
 
 type Fetcher[V any] struct {
-	ctx          context.Context
-	ctxCancel    context.CancelFunc
-	resourceType string
-	name         string
-	vehicle      P.Vehicle
-	bundleFile   BundleFile
-	updatedAt    time.Time
-	hash         utils.HashType
-	parser       Parser[V]
-	interval     time.Duration
-	onUpdate     func(V)
-	watcher      *fswatch.Watcher
-	loadBufMutex sync.Mutex
-	backoff      slowdown.Backoff
+	ctx                  context.Context
+	ctxCancel            context.CancelFunc
+	resourceType         string
+	name                 string
+	vehicle              P.Vehicle
+	bundleFile           BundleFile
+	metaMu               sync.RWMutex
+	updatedAt            time.Time
+	hash                 utils.HashType
+	parser               Parser[V]
+	interval             time.Duration
+	initialRemoteTimeout time.Duration
+	onUpdate             func(V)
+	watcher              *fswatch.Watcher
+	loadBufMutex         sync.Mutex
+	backoff              slowdown.Backoff
 }
 
 func (f *Fetcher[V]) Name() string {
@@ -50,23 +58,54 @@ func (f *Fetcher[V]) VehicleType() P.VehicleType {
 }
 
 func (f *Fetcher[V]) UpdatedAt() time.Time {
-	return f.updatedAt
+	f.metaMu.RLock()
+	t := f.updatedAt
+	f.metaMu.RUnlock()
+	return t
+}
+
+func (f *Fetcher[V]) setUpdatedAt(t time.Time) {
+	f.metaMu.Lock()
+	f.updatedAt = t
+	f.metaMu.Unlock()
+}
+
+func (f *Fetcher[V]) getHash() utils.HashType {
+	f.metaMu.RLock()
+	h := f.hash
+	f.metaMu.RUnlock()
+	return h
+}
+
+func (f *Fetcher[V]) setMeta(updatedAt time.Time, hash utils.HashType) {
+	f.metaMu.Lock()
+	f.updatedAt = updatedAt
+	f.hash = hash
+	f.metaMu.Unlock()
+}
+
+func (f *Fetcher[V]) effectiveInitialRemoteTimeout() time.Duration {
+	if f.initialRemoteTimeout > 0 {
+		return f.initialRemoteTimeout
+	}
+	return initialRemoteFetchTimeout
 }
 
 func (f *Fetcher[V]) Initial() (V, error) {
 	if stat, fErr := os.Stat(f.vehicle.Path()); fErr == nil {
 		// local file exists, use it first
-		buf, err := os.ReadFile(f.vehicle.Path())
-		modTime := stat.ModTime()
-		contents, _, err := f.loadBuf(buf, utils.MakeHash(buf), false)
-		f.updatedAt = modTime // reset updatedAt to file's modTime
+		if buf, rErr := os.ReadFile(f.vehicle.Path()); rErr == nil {
+			modTime := stat.ModTime()
+			contents, _, err := f.loadBuf(buf, utils.MakeHash(buf), false)
+			f.setUpdatedAt(modTime) // reset updatedAt to file's modTime
 
-		if err == nil {
-			err = f.startPullLoop(time.Since(modTime) > f.interval)
-			if err != nil {
-				return lo.Empty[V](), err
+			if err == nil {
+				err = f.startPullLoop(f.interval > 0 && time.Since(modTime) > f.interval)
+				if err != nil {
+					return lo.Empty[V](), err
+				}
+				return contents, nil
 			}
-			return contents, nil
 		}
 	}
 
@@ -75,33 +114,44 @@ func (f *Fetcher[V]) Initial() (V, error) {
 		// bundle file exists, use it first
 		if file, fErr := f.bundleFile(); fErr == nil {
 			defer file.Close()
-			buf, err := io.ReadAll(file)
-			var modTime time.Time
-			if stat, sErr := file.Stat(); sErr == nil {
-				modTime = stat.ModTime()
-			}
-			contents, _, err := f.loadBuf(buf, utils.MakeHash(buf), true)
-			f.updatedAt = modTime // reset updatedAt to file's modTime
-
-			if err == nil {
-				log.Infoln("[Provider] %s extract successful from bundle file", f.Name())
-				err = f.startPullLoop(time.Since(modTime) > f.interval)
-				if err != nil {
-					return lo.Empty[V](), err
+			if buf, rErr := io.ReadAll(file); rErr == nil {
+				var modTime time.Time
+				if stat, sErr := file.Stat(); sErr == nil {
+					modTime = stat.ModTime()
 				}
-				return contents, nil
+				contents, _, err := f.loadBuf(buf, utils.MakeHash(buf), true)
+				f.setUpdatedAt(modTime) // reset updatedAt to file's modTime
+
+				if err == nil {
+					log.Infoln("[Provider] %s extract successful from bundle file", f.Name())
+					err = f.startPullLoop(f.interval > 0 && time.Since(modTime) > f.interval)
+					if err != nil {
+						return lo.Empty[V](), err
+					}
+					return contents, nil
+				}
+				log.Warnln("[Provider] %s read bundle file error: %s", f.Name(), err.Error())
+			} else {
+				log.Warnln("[Provider] %s read bundle file error: %s", f.Name(), rErr.Error())
 			}
-			log.Warnln("[Provider] %s read bundle file error: %s", f.Name(), err.Error())
 		} else {
 			log.Warnln("[Provider] %s read bundle file error: %s", f.Name(), fErr.Error())
 		}
 	}
 
 	// parse local file error, fallback to remote
-	contents, _, updateErr := f.Update()
+	var (
+		contents  V
+		updateErr error
+	)
+	if f.vehicle.Type() != P.File {
+		contents, _, updateErr = f.updateWithTimeout(f.effectiveInitialRemoteTimeout())
+	} else {
+		contents, _, updateErr = f.Update()
+	}
 
-	// start the pull loop even if f.Update() failed
-	err := f.startPullLoop(false)
+	// start the pull loop even if initial remote fetch timed out or failed
+	err := f.startPullLoop(updateErr != nil)
 	if err != nil {
 		return lo.Empty[V](), err
 	}
@@ -114,7 +164,17 @@ func (f *Fetcher[V]) Initial() (V, error) {
 }
 
 func (f *Fetcher[V]) Update() (V, bool, error) {
-	buf, hash, err := f.vehicle.Read(f.ctx, f.hash)
+	return f.updateWithContext(f.ctx)
+}
+
+func (f *Fetcher[V]) updateWithTimeout(timeout time.Duration) (V, bool, error) {
+	ctx, cancel := context.WithTimeout(f.ctx, timeout)
+	defer cancel()
+	return f.updateWithContext(ctx)
+}
+
+func (f *Fetcher[V]) updateWithContext(ctx context.Context) (V, bool, error) {
+	buf, hash, err := f.vehicle.Read(ctx, f.getHash())
 	if err != nil {
 		f.backoff.AddAttempt() // add a failed attempt to backoff
 		return lo.Empty[V](), false, err
@@ -131,11 +191,11 @@ func (f *Fetcher[V]) loadBuf(buf []byte, hash utils.HashType, updateFile bool) (
 	defer f.loadBufMutex.Unlock()
 
 	now := time.Now()
-	if f.hash.Equal(hash) {
+	if f.getHash().Equal(hash) {
 		if updateFile {
 			_ = os.Chtimes(f.vehicle.Path(), now, now)
 		}
-		f.updatedAt = now
+		f.setUpdatedAt(now)
 		f.backoff.Reset() // no error, reset backoff
 		return lo.Empty[V](), true, nil
 	}
@@ -156,8 +216,7 @@ func (f *Fetcher[V]) loadBuf(buf []byte, hash utils.HashType, updateFile bool) (
 			return lo.Empty[V](), false, err
 		}
 	}
-	f.updatedAt = now
-	f.hash = hash
+	f.setMeta(now, hash)
 
 	if f.onUpdate != nil {
 		f.onUpdate(contents)
@@ -174,20 +233,55 @@ func (f *Fetcher[V]) Close() error {
 	return nil
 }
 
+func (f *Fetcher[V]) nextPullInterval(useElapsed bool) (time.Duration, bool) {
+	if attempt := f.backoff.Attempt(); attempt > 0 {
+		retryAttempt := attempt - 1
+		if retryAttempt < 0 {
+			retryAttempt = 0
+		}
+		delay := f.backoff.ForAttempt(retryAttempt)
+		if f.interval > 0 && f.interval < delay {
+			delay = f.interval
+		}
+		if delay <= 0 {
+			delay = defaultMinRetryBackoff
+		}
+		return delay, true
+	}
+	if f.interval <= 0 {
+		return 0, false
+	}
+	if useElapsed {
+		if updatedAt := f.UpdatedAt(); !updatedAt.IsZero() {
+			wait := f.interval - time.Since(updatedAt)
+			if wait > f.interval {
+				wait = f.interval
+			}
+			if wait < 0 {
+				wait = 0
+			}
+			return wait, true
+		}
+	}
+	return f.interval, true
+}
+
 func (f *Fetcher[V]) pullLoop(forceUpdate bool) {
-	initialInterval := f.interval - time.Since(f.updatedAt)
-	if initialInterval > f.interval {
-		initialInterval = f.interval
+	if forceUpdate {
+		if f.UpdatedAt().IsZero() {
+			log.Infoln("[Provider] %s initial remote fetch failed, retrying in background", f.Name())
+		} else {
+			log.Warnln("[Provider] %s not updated for a long time, force refresh", f.Name())
+		}
+		f.updateWithLog()
+		if f.ctx.Err() != nil {
+			return
+		}
 	}
 
-	if forceUpdate {
-		log.Warnln("[Provider] %s not updated for a long time, force refresh", f.Name())
-		f.updateWithLog()
-	}
-	if attempt := f.backoff.Attempt(); attempt > 0 { // f.Update() was failed, decrease the interval from backoff to achieve fast retry
-		if duration := f.backoff.ForAttempt(attempt); duration < initialInterval {
-			initialInterval = duration
-		}
+	initialInterval, ok := f.nextPullInterval(!forceUpdate)
+	if !ok {
+		return
 	}
 
 	timer := time.NewTimer(initialInterval)
@@ -196,11 +290,9 @@ func (f *Fetcher[V]) pullLoop(forceUpdate bool) {
 		select {
 		case <-timer.C:
 			f.updateWithLog()
-			interval := f.interval
-			if attempt := f.backoff.Attempt(); attempt > 0 { // f.Update() was failed, decrease the interval from backoff to achieve fast retry
-				if duration := f.backoff.ForAttempt(attempt); duration < interval {
-					interval = duration
-				}
+			interval, cont := f.nextPullInterval(false)
+			if !cont {
+				return
 			}
 			timer.Reset(interval)
 		case <-f.ctx.Done():
@@ -223,7 +315,7 @@ func (f *Fetcher[V]) startPullLoop(forceUpdate bool) (err error) {
 		if err != nil {
 			return err
 		}
-	} else if f.interval > 0 {
+	} else if f.interval > 0 || forceUpdate {
 		go f.pullLoop(forceUpdate)
 	}
 	return
@@ -251,24 +343,29 @@ func (f *Fetcher[V]) updateWithLog() {
 
 func NewFetcher[V any](name string, interval time.Duration, vehicle P.Vehicle, bundleFile BundleFile, parser Parser[V], onUpdate func(V)) *Fetcher[V] {
 	ctx, cancel := context.WithCancel(context.Background())
-	minBackoff := 10 * time.Second
-	if interval < minBackoff {
+	minBackoff := defaultMinRetryBackoff
+	if interval > 0 && interval < minBackoff {
 		minBackoff = interval
 	}
+	maxBackoff := interval
+	if maxBackoff <= 0 {
+		maxBackoff = defaultMaxRetryBackoff
+	}
 	return &Fetcher[V]{
-		ctx:        ctx,
-		ctxCancel:  cancel,
-		name:       name,
-		bundleFile: bundleFile,
-		vehicle:    vehicle,
-		parser:     parser,
-		onUpdate:   onUpdate,
-		interval:   interval,
+		ctx:                  ctx,
+		ctxCancel:            cancel,
+		name:                 name,
+		bundleFile:           bundleFile,
+		vehicle:              vehicle,
+		parser:               parser,
+		onUpdate:             onUpdate,
+		interval:             interval,
+		initialRemoteTimeout: initialRemoteFetchTimeout,
 		backoff: slowdown.Backoff{
 			Factor: 2,
 			Jitter: false,
 			Min:    minBackoff,
-			Max:    interval,
+			Max:    maxBackoff,
 		},
 	}
 }

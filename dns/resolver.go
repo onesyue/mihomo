@@ -463,12 +463,16 @@ func (r *Resolver) Invalid() bool {
 func (r *Resolver) ClearCache() {
 	if r != nil {
 		r.cacheMu.Lock()
-		defer r.cacheMu.Unlock()
 		r.cacheGeneration++
 		if r.cache != nil {
 			r.cache.Clear()
 		}
 		r.evictCooldown.Clear()
+		dr := r.defaultResolver
+		r.cacheMu.Unlock()
+		if dr != nil && dr != r {
+			dr.ClearCache()
+		}
 	}
 }
 

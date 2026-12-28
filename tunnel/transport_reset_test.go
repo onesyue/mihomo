@@ -6,6 +6,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/metacubex/mihomo/common/utils"
 	"github.com/metacubex/mihomo/component/resolver"
@@ -201,7 +202,9 @@ func (r *recordingTunnelResolver) LookupIPv6(context.Context, string) ([]netip.A
 	return nil, resolver.ErrIPv6Disabled
 }
 
-func (r *recordingTunnelResolver) ResolveECH(context.Context, string) ([]byte, error) { return nil, nil }
+func (r *recordingTunnelResolver) ResolveECH(context.Context, string) ([]byte, error) {
+	return nil, nil
+}
 func (r *recordingTunnelResolver) ExchangeContext(context.Context, *D.Msg) (*D.Msg, error) {
 	return nil, nil
 }
@@ -367,10 +370,107 @@ func TestResetOutboundTransportsAndDNSClearsResolversSynchronously(t *testing.T)
 	ResetOutboundTransportsAndDNS()
 
 	require.Equal(t, int32(1), resets.Load())
-	require.Equal(t, int32(1), defRes.clearCaches.Load())
-	require.Equal(t, int32(1), defRes.resetConns.Load())
-	require.Equal(t, int32(1), proxyRes.clearCaches.Load())
-	require.Equal(t, int32(1), proxyRes.resetConns.Load())
-	require.Equal(t, int32(1), sysRes.clearCaches.Load())
-	require.Equal(t, int32(1), sysRes.resetConns.Load())
+	require.Equal(t, int32(1), defRes.clearCaches.Load(), "DefaultResolver cache must be evicted synchronously before return")
+	require.Equal(t, int32(1), proxyRes.clearCaches.Load(), "ProxyServerHostResolver cache must be evicted synchronously before return")
+	require.Equal(t, int32(1), sysRes.clearCaches.Load(), "SystemResolver cache must be evicted synchronously before return")
+
+	require.Eventually(t, func() bool {
+		return defRes.resetConns.Load() == 1 &&
+			proxyRes.resetConns.Load() == 1 &&
+			sysRes.resetConns.Load() == 1
+	}, time.Second, 2*time.Millisecond)
+	require.Equal(t, int32(1), defRes.resetConns.Load(), "shared Default/Direct resolver must only reset once")
+}
+
+type blockingDoHHandshakeResolver struct {
+	recordingTunnelResolver
+	clientMu     sync.Mutex
+	resetEntered chan struct{}
+	resetDone    chan struct{}
+	enterOnce    sync.Once
+	doneOnce     sync.Once
+}
+
+func (r *blockingDoHHandshakeResolver) ResetConnection() {
+	r.enterOnce.Do(func() { close(r.resetEntered) })
+	r.clientMu.Lock()
+	r.resetConns.Add(1)
+	r.clientMu.Unlock()
+	r.doneOnce.Do(func() { close(r.resetDone) })
+}
+
+func TestResetOutboundTransportsAndDNSReturnsFastWhileDoHBlockedIn5sHandshake(t *testing.T) {
+	configMux.RLock()
+	origProxies := proxies
+	origProviders := providers
+	configMux.RUnlock()
+	origDefault := resolver.DefaultResolver
+	origProxy := resolver.ProxyServerHostResolver
+	origDirect := resolver.DirectHostResolver
+	origSystem := resolver.SystemResolver
+	t.Cleanup(func() {
+		UpdateProxies(origProxies, origProviders)
+		resolver.DefaultResolver = origDefault
+		resolver.ProxyServerHostResolver = origProxy
+		resolver.DirectHostResolver = origDirect
+		resolver.SystemResolver = origSystem
+	})
+
+	var proxyResets atomic.Int32
+	p1 := &stubProxyWrapper{ProxyAdapter: &stubProxyAdapter{name: "hy2-fast-switch", resets: &proxyResets}}
+	UpdateProxies(map[string]C.Proxy{"hy2-fast-switch": p1}, nil)
+
+	dohBlocked := &blockingDoHHandshakeResolver{
+		resetEntered: make(chan struct{}),
+		resetDone:    make(chan struct{}),
+	}
+	// Simulate an in-flight DoH query holding doh.clientMu during a 5-second stalled handshake.
+	dohBlocked.clientMu.Lock()
+	handshakeRelease := make(chan struct{})
+	handshakeDone := make(chan struct{})
+	go func() {
+		defer close(handshakeDone)
+		select {
+		case <-handshakeRelease:
+		case <-time.After(5 * time.Second):
+		}
+		dohBlocked.clientMu.Unlock()
+	}()
+	t.Cleanup(func() {
+		select {
+		case <-handshakeRelease:
+		default:
+			close(handshakeRelease)
+		}
+		<-handshakeDone
+		<-dohBlocked.resetDone
+	})
+
+	resolver.DefaultResolver = dohBlocked
+	resolver.ProxyServerHostResolver = dohBlocked
+	resolver.DirectHostResolver = dohBlocked
+	resolver.SystemResolver = nil
+
+	start := time.Now()
+	ResetOutboundTransportsAndDNS()
+	elapsed := time.Since(start)
+
+	require.Less(t, elapsed, 50*time.Millisecond, "ResetOutboundTransportsAndDNS must never stall OS callbacks on wedged DoH clientMu")
+	require.Equal(t, int32(1), proxyResets.Load(), "outbound transports must reset synchronously")
+	require.Equal(t, int32(1), dohBlocked.clearCaches.Load(), "DNS cache must be cleared synchronously before return")
+	require.Zero(t, dohBlocked.resetConns.Load(), "wedged clientMu must still hold ResetConnection in background")
+
+	select {
+	case <-dohBlocked.resetEntered:
+	case <-time.After(time.Second):
+		t.Fatal("async ResetConnection goroutine did not start")
+	}
+
+	close(handshakeRelease)
+	select {
+	case <-dohBlocked.resetDone:
+	case <-time.After(time.Second):
+		t.Fatal("async ResetConnection did not complete after handshake released clientMu")
+	}
+	require.Equal(t, int32(1), dohBlocked.resetConns.Load(), "aliased resolver slots must deduplicate async ResetConnection")
 }
