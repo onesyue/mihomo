@@ -81,12 +81,17 @@ func newAutomaticSelection(retryEnabled bool) automaticSelection {
 }
 
 func (s *automaticSelection) setSelected(name string) {
+	_ = s.setSelectedGeneration(name)
+}
+
+func (s *automaticSelection) setSelectedGeneration(name string) uint64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.generation++
 	s.selected = name
 	s.manual = name != ""
 	s.invalidateLeaseLocked()
+	return s.generation
 }
 
 // Only in-flight optional dials observe this context. Returned user streams

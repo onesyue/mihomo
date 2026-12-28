@@ -493,6 +493,7 @@ func ChooseHealthy(proxies []C.Proxy, url string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	defer func() { _ = fallback.Close() }()
 	return fallback.Now(), nil
 }
 

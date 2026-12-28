@@ -310,12 +310,53 @@ func (f *Fallback) Set(name string) error {
 		return errors.New("proxy not exist")
 	}
 
-	f.automaticSelection.setSelected(name)
+	gen := f.automaticSelection.setSelectedGeneration(name)
 	if !p.AliveForTestUrl(f.testUrl) {
-		ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond*time.Duration(5000))
-		defer cancel()
+		f.probeMu.Lock()
+		if f.probesClosed {
+			f.probeMu.Unlock()
+			return nil
+		}
+		baseCtx := f.probeCtx
+		if baseCtx == nil {
+			baseCtx = context.Background()
+		}
+		if baseCtx.Err() != nil {
+			f.probeMu.Unlock()
+			return nil
+		}
+		f.probeWG.Add(1)
+		f.probeMu.Unlock()
+
+		timeout := 5000 * time.Millisecond
+		if f.testTimeout > 0 {
+			timeout = time.Duration(f.testTimeout) * time.Millisecond
+		}
+		testURL := f.testUrl
 		expectedStatus, _ := utils.NewUnsignedRanges[uint16](f.expectedStatus)
-		_, _ = p.URLTest(ctx, f.testUrl, expectedStatus)
+
+		go func() {
+			defer f.probeWG.Done()
+			defer func() {
+				_ = recover()
+			}()
+
+			ctx, cancel := context.WithTimeout(baseCtx, timeout)
+			defer cancel()
+
+			delay, err := p.URLTest(ctx, testURL, expectedStatus)
+			if baseCtx.Err() != nil {
+				return
+			}
+			if err == nil && (delay > 0 || p.AliveForTestUrl(testURL)) {
+				f.breaker.recordSuccess(p)
+				f.automaticSelection.mu.Lock()
+				if !f.automaticSelection.retired && f.automaticSelection.manual && f.automaticSelection.generation == gen {
+					f.automaticSelection.selected = name
+				}
+				f.automaticSelection.mu.Unlock()
+			}
+		}()
 	}
 
 	return nil

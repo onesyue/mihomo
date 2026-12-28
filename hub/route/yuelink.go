@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"github.com/metacubex/chi"
@@ -288,22 +289,91 @@ func getYueLinkRuleMatch(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// staleConnectionSweeper drains pre-switch tracked connections on at most one
+// coalescing background goroutine (0 Hz when idle), deduplicating by
+// tracker.ID() so HTTP handlers return in <1 ms without blocking on wedged
+// socket teardowns or closing post-switch newly dialed/pre-warmed sockets.
+type staleConnectionSweeper struct {
+	mu      sync.Mutex
+	pending []statistic.Tracker
+	running bool
+}
+
+var networkChangeConnSweeper staleConnectionSweeper
+
+func (s *staleConnectionSweeper) enqueue(trackers []statistic.Tracker) {
+	if len(trackers) == 0 {
+		return
+	}
+	s.mu.Lock()
+	s.pending = append(s.pending, trackers...)
+	if s.running {
+		s.mu.Unlock()
+		return
+	}
+	s.running = true
+	s.mu.Unlock()
+	go s.run()
+}
+
+func (s *staleConnectionSweeper) run() {
+	seen := make(map[string]struct{})
+	for {
+		s.mu.Lock()
+		if len(s.pending) == 0 {
+			s.running = false
+			s.mu.Unlock()
+			return
+		}
+		batch := s.pending
+		s.pending = nil
+		s.mu.Unlock()
+
+		for _, tracker := range batch {
+			if tracker == nil {
+				continue
+			}
+			if id := tracker.ID(); id != "" {
+				if _, dup := seen[id]; dup {
+					continue
+				}
+				seen[id] = struct{}{}
+			}
+			_ = tracker.Close()
+		}
+	}
+}
+
+func snapshotTrackedConnections() []statistic.Tracker {
+	var trackers []statistic.Tracker
+	statistic.DefaultManager.Range(func(c statistic.Tracker) bool {
+		trackers = append(trackers, c)
+		return true
+	})
+	return trackers
+}
+
+func preWarmActiveOutboundsIfReady() {
+	if !isYueLinkRecoveryReady() {
+		return
+	}
+	go func() {
+		if isYueLinkRecoveryReady() {
+			tunnel.PreWarmActiveOutbounds()
+		}
+	}()
+}
+
 func postYueLinkQuicDNSReset(w http.ResponseWriter, r *http.Request) {
 	tunnel.ResetOutboundTransportsAndDNS()
-	if isYueLinkRecoveryReady() {
-		go tunnel.PreWarmActiveOutbounds()
-	}
+	preWarmActiveOutboundsIfReady()
 	render.NoContent(w, r)
 }
 
 func postYueLinkNetworkChanged(w http.ResponseWriter, r *http.Request) {
-	statistic.DefaultManager.Range(func(c statistic.Tracker) bool {
-		_ = c.Close()
-		return true
-	})
+	stale := snapshotTrackedConnections()
 	tunnel.ResetOutboundTransportsAndDNS()
-	if isYueLinkRecoveryReady() {
-		go tunnel.PreWarmActiveOutbounds()
-	}
+	networkChangeConnSweeper.enqueue(stale)
+	preWarmActiveOutboundsIfReady()
 	render.NoContent(w, r)
 }

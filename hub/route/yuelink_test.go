@@ -228,7 +228,7 @@ func TestYueLinkNetworkChangedRouteResetsOutboundTransportsAndPreservesFakeIP(t 
 
 	require.Equal(t, http.StatusNoContent, rec.Code)
 	require.Equal(t, int32(1), stub.resets.Load())
-	require.True(t, trackedRaw.closed.Load(), "active tracked connection should be closed on network/wake reset")
+	require.Eventually(t, trackedRaw.closed.Load, time.Second, 5*time.Millisecond, "active tracked connection should be closed on network/wake reset")
 	host, ok := pool.LookBack(syntheticIP)
 	require.True(t, ok)
 	require.Equal(t, "keepalive.yue.to", host)
@@ -318,4 +318,225 @@ func TestYueLinkDiagnosticsRouteExposesPortHopAndFailoverCounters(t *testing.T) 
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &payload))
 	require.GreaterOrEqual(t, payload.Hy2PortHops, hopBefore+1)
 	require.GreaterOrEqual(t, payload.GroupFastFailovers, foBefore+1)
+}
+
+type slowRouteSweepTracker struct {
+	C.Connection
+	id                  string
+	info                *statistic.TrackerInfo
+	blockFor            time.Duration
+	abortCh             <-chan struct{}
+	resetsSource        *atomic.Int32
+	resetsBeforeFinish  atomic.Int32
+	closeStarted        atomic.Bool
+	closeCompleted      atomic.Bool
+	closeCalls          atomic.Int32
+	leaveDefaultManager bool
+}
+
+func (s *slowRouteSweepTracker) ID() string                   { return s.id }
+func (s *slowRouteSweepTracker) Info() *statistic.TrackerInfo { return s.info }
+func (s *slowRouteSweepTracker) MarshalJSON() ([]byte, error) {
+	return []byte(`{"id":"` + s.id + `"}`), nil
+}
+
+func (s *slowRouteSweepTracker) Close() error {
+	s.closeCalls.Add(1)
+	s.closeStarted.Store(true)
+	if s.blockFor > 0 {
+		timer := time.NewTimer(s.blockFor)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+		case <-s.abortCh:
+		}
+	}
+	if s.resetsSource != nil {
+		s.resetsBeforeFinish.Store(s.resetsSource.Load())
+	}
+	s.closeCompleted.Store(true)
+	if s.leaveDefaultManager {
+		statistic.DefaultManager.Leave(s)
+	}
+	return nil
+}
+
+type routePreWarmResetStub struct {
+	routeResetStub
+	prewarms atomic.Int32
+}
+
+func (r *routePreWarmResetStub) PreWarmTransport(context.Context) error {
+	r.prewarms.Add(1)
+	return nil
+}
+
+func waitRouteConnSweeperIdle(t *testing.T, s *staleConnectionSweeper) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return !s.running && len(s.pending) == 0
+	}, 3*time.Second, 5*time.Millisecond)
+}
+
+func TestYueLinkNetworkChangedNonBlockingSweepOrderAndDeduplication(t *testing.T) {
+	origProxies := tunnel.Proxies()
+	origProviders := tunnel.Providers()
+	origStatus := tunnel.Status()
+	abortCh := make(chan struct{})
+	t.Cleanup(func() {
+		close(abortCh)
+		waitRouteConnSweeperIdle(t, &networkChangeConnSweeper)
+		SetYueLinkRecoveryReady(nil)
+		tunnel.CancelPreWarm()
+		tunnel.UpdateProxies(origProxies, origProviders)
+		switch origStatus {
+		case tunnel.Running:
+			tunnel.OnRunning()
+		case tunnel.Inner:
+			tunnel.OnInnerLoading()
+		default:
+			tunnel.OnSuspend()
+		}
+	})
+
+	SetYueLinkRecoveryReady(func() bool { return false })
+	stub := &routeResetStub{
+		Base: outbound.NewBase(outbound.BaseOption{Name: "hy2-nonblocking-stub", Type: C.Hysteria2}),
+	}
+	tunnel.UpdateProxies(
+		map[string]C.Proxy{"hy2-nonblocking-stub": adapter.NewProxy(outbound.NewAutoCloseProxyAdapter(stub))},
+		map[string]P.ProxyProvider{},
+	)
+
+	wedgedTracker := &slowRouteSweepTracker{
+		id:                  "wedged-pre-switch-tracker",
+		info:                &statistic.TrackerInfo{},
+		blockFor:            500 * time.Millisecond,
+		abortCh:             abortCh,
+		resetsSource:        &stub.resets,
+		leaveDefaultManager: true,
+	}
+	statistic.DefaultManager.Join(wedgedTracker)
+	t.Cleanup(func() { statistic.DefaultManager.Leave(wedgedTracker) })
+
+	mux := router(false, "sweep-secret", "", Cors{})
+	req1 := httptest.NewRequest(http.MethodPost, "/yuelink/network/changed", nil)
+	req1.Header.Set("Authorization", "Bearer sweep-secret")
+	rec1 := httptest.NewRecorder()
+
+	start := time.Now()
+	mux.ServeHTTP(rec1, req1)
+	elapsed := time.Since(start)
+
+	require.Equal(t, http.StatusNoContent, rec1.Code)
+	require.Less(t, elapsed, 50*time.Millisecond, "POST /yuelink/network/changed must not wait for 500ms Tracker.Close()")
+	require.Equal(t, int32(1), stub.resets.Load(), "ResetOutboundTransportsAndDNS must run synchronously before handler returns")
+	require.False(t, wedgedTracker.closeCompleted.Load(), "ResetOutboundTransportsAndDNS must complete before 500ms Close() finishes")
+
+	// Rapid second flap while wedgedTracker is still mid-Close (and still in
+	// DefaultManager) must return in <50ms and deduplicate wedgedTracker by ID.
+	req2 := httptest.NewRequest(http.MethodPost, "/yuelink/network/changed", nil)
+	req2.Header.Set("Authorization", "Bearer sweep-secret")
+	rec2 := httptest.NewRecorder()
+	start2 := time.Now()
+	mux.ServeHTTP(rec2, req2)
+	elapsed2 := time.Since(start2)
+	require.Equal(t, http.StatusNoContent, rec2.Code)
+	require.Less(t, elapsed2, 50*time.Millisecond)
+	require.Equal(t, int32(2), stub.resets.Load())
+
+	// A post-switch connection joined AFTER the handler returned must NOT be closed
+	// by the background sweeper draining pre-switch snapshots.
+	postSwitchTracker := &slowRouteSweepTracker{
+		id:                  "post-switch-fresh-tracker",
+		info:                &statistic.TrackerInfo{},
+		abortCh:             abortCh,
+		leaveDefaultManager: true,
+	}
+	statistic.DefaultManager.Join(postSwitchTracker)
+	t.Cleanup(func() { statistic.DefaultManager.Leave(postSwitchTracker) })
+
+	waitRouteConnSweeperIdle(t, &networkChangeConnSweeper)
+	require.True(t, wedgedTracker.closeCompleted.Load())
+	require.GreaterOrEqual(t, wedgedTracker.resetsBeforeFinish.Load(), int32(1))
+	require.Equal(t, int32(1), wedgedTracker.closeCalls.Load(), "duplicate pre-switch tracker ID across coalesced flaps must be closed once")
+	require.Equal(t, int32(0), postSwitchTracker.closeCalls.Load(), "post-switch tracker must never be swept")
+
+	// Direct batch deduplication check: duplicate tracker IDs in a single slice are closed once.
+	var localSweeper staleConnectionSweeper
+	dupA := &slowRouteSweepTracker{id: "same-tracker-id", info: &statistic.TrackerInfo{}, abortCh: abortCh}
+	dupB := &slowRouteSweepTracker{id: "same-tracker-id", info: &statistic.TrackerInfo{}, abortCh: abortCh}
+	uniqueC := &slowRouteSweepTracker{id: "other-tracker-id", info: &statistic.TrackerInfo{}, abortCh: abortCh}
+	localSweeper.enqueue([]statistic.Tracker{dupA, dupB, uniqueC})
+	waitRouteConnSweeperIdle(t, &localSweeper)
+	require.Equal(t, int32(1), dupA.closeCalls.Load()+dupB.closeCalls.Load(), "duplicate tracker IDs in batch must be closed once")
+	require.Equal(t, int32(1), uniqueC.closeCalls.Load())
+}
+
+func TestYueLinkNetworkResetRoutesGuardPreWarmBehindRecoveryReadiness(t *testing.T) {
+	origProxies := tunnel.Proxies()
+	origProviders := tunnel.Providers()
+	origMode := tunnel.Mode()
+	origStatus := tunnel.Status()
+	t.Cleanup(func() {
+		SetYueLinkRecoveryReady(nil)
+		tunnel.CancelPreWarm()
+		waitRouteConnSweeperIdle(t, &networkChangeConnSweeper)
+		tunnel.UpdateProxies(origProxies, origProviders)
+		tunnel.SetMode(origMode)
+		switch origStatus {
+		case tunnel.Running:
+			tunnel.OnRunning()
+		case tunnel.Inner:
+			tunnel.OnInnerLoading()
+		default:
+			tunnel.OnSuspend()
+		}
+	})
+
+	stub := &routePreWarmResetStub{
+		routeResetStub: routeResetStub{
+			Base: outbound.NewBase(outbound.BaseOption{Name: "hy2-prewarm-ready-stub", Type: C.Hysteria2}),
+		},
+	}
+	tunnel.UpdateProxies(
+		map[string]C.Proxy{"GLOBAL": adapter.NewProxy(stub)},
+		map[string]P.ProxyProvider{},
+	)
+	tunnel.SetMode(tunnel.Global)
+	tunnel.OnRunning()
+
+	mux := router(false, "ready-secret", "", Cors{})
+	post := func(path string) {
+		req := httptest.NewRequest(http.MethodPost, path, nil)
+		req.Header.Set("Authorization", "Bearer ready-secret")
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		require.Equal(t, http.StatusNoContent, rec.Code)
+	}
+
+	// 1) Even when tunnel.Status() == tunnel.Running, a false isYueLinkRecoveryReady()
+	//    predicate suppresses PreWarmActiveOutbounds on both routes.
+	SetYueLinkRecoveryReady(func() bool { return false })
+	post("/yuelink/recovery/quic-dns-reset")
+	post("/yuelink/network/changed")
+	time.Sleep(40 * time.Millisecond)
+	require.Equal(t, int32(2), stub.resets.Load())
+	require.Equal(t, int32(0), stub.prewarms.Load(), "PreWarmActiveOutbounds must not run while isYueLinkRecoveryReady() is false")
+
+	// 2) Once isYueLinkRecoveryReady() is true, both routes trigger PreWarmActiveOutbounds.
+	SetYueLinkRecoveryReady(func() bool { return true })
+	time.Sleep(220 * time.Millisecond)
+	post("/yuelink/recovery/quic-dns-reset")
+	require.Eventually(t, func() bool {
+		return stub.prewarms.Load() == 1
+	}, time.Second, 5*time.Millisecond)
+
+	time.Sleep(220 * time.Millisecond)
+	post("/yuelink/network/changed")
+	require.Eventually(t, func() bool {
+		return stub.prewarms.Load() == 2
+	}, time.Second, 5*time.Millisecond)
 }

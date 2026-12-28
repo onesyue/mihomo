@@ -533,3 +533,36 @@ func TestProbeWaterfallBreakdownOnHTTPSAndFailureStages(t *testing.T) {
 		t.Fatalf("expected dns failure stage, got %q", got)
 	}
 }
+
+type chooseHealthyStubProxy struct {
+	C.Proxy
+	alive bool
+}
+
+func (p *chooseHealthyStubProxy) AliveForTestUrl(string) bool { return p.alive }
+
+func TestChooseHealthyClosesEphemeralFallbackCleanly(t *testing.T) {
+	const targetURL = "https://cp.cloudflare.com/generate_204"
+	dead := &chooseHealthyStubProxy{
+		Proxy: adapter.NewProxy(outbound.NewBase(outbound.BaseOption{Name: "dead-leaf", Type: C.Hysteria2})),
+		alive: false,
+	}
+	alive := &chooseHealthyStubProxy{
+		Proxy: adapter.NewProxy(outbound.NewBase(outbound.BaseOption{Name: "alive-leaf", Type: C.Vless})),
+		alive: true,
+	}
+
+	if _, err := ChooseHealthy([]C.Proxy{dead}, targetURL); !errors.Is(err, errScope) {
+		t.Fatalf("expected errScope when all candidates are dead, got %v", err)
+	}
+
+	for range 64 {
+		chosen, err := ChooseHealthy([]C.Proxy{dead, alive}, targetURL)
+		if err != nil {
+			t.Fatalf("ChooseHealthy unexpected error: %v", err)
+		}
+		if chosen != "alive-leaf" {
+			t.Fatalf("ChooseHealthy = %q, want %q", chosen, "alive-leaf")
+		}
+	}
+}

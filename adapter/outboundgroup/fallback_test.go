@@ -3,11 +3,13 @@ package outboundgroup
 import (
 	"context"
 	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/metacubex/mihomo/common/utils"
 	C "github.com/metacubex/mihomo/constant"
 	P "github.com/metacubex/mihomo/constant/provider"
 	"github.com/stretchr/testify/require"
@@ -143,4 +145,145 @@ func TestSerialFiveSecondDialFailuresTriggerHealthCheck(t *testing.T) {
 			})
 		}
 	}
+}
+
+type slowFallbackProbeProxy struct {
+	C.Proxy
+	name         string
+	alive        atomic.Bool
+	probeStarted chan struct{}
+	probeExited  chan struct{}
+	startOnce    sync.Once
+	exitOnce     sync.Once
+	ctxErrVal    atomic.Value
+	probeFn      func(ctx context.Context) (uint16, error)
+}
+
+func (p *slowFallbackProbeProxy) Name() string                      { return p.name }
+func (p *slowFallbackProbeProxy) AliveForTestUrl(string) bool       { return p.alive.Load() }
+func (p *slowFallbackProbeProxy) LastDelayForTestUrl(string) uint16 { return 25 }
+
+func (p *slowFallbackProbeProxy) URLTest(ctx context.Context, _ string, _ utils.IntRanges[uint16]) (uint16, error) {
+	p.startOnce.Do(func() {
+		if p.probeStarted != nil {
+			close(p.probeStarted)
+		}
+	})
+	defer p.exitOnce.Do(func() {
+		if p.probeExited != nil {
+			close(p.probeExited)
+		}
+	})
+	if p.probeFn != nil {
+		return p.probeFn(ctx)
+	}
+	<-ctx.Done()
+	if err := ctx.Err(); err != nil {
+		p.ctxErrVal.Store(err)
+		return 0, err
+	}
+	return 0, nil
+}
+
+func TestFallbackSetReturnsImmediatelyAndCancelsOnClose(t *testing.T) {
+	t.Parallel()
+	healthy := &measuredProxy{name: "healthy", alive: true, delay: 20}
+	slow := &slowFallbackProbeProxy{
+		name:         "slow-dead",
+		probeStarted: make(chan struct{}),
+		probeExited:  make(chan struct{}),
+	}
+	provider := &measuredProvider{proxies: []C.Proxy{healthy, slow}, version: 1}
+	group, err := NewFallback(
+		GroupCommonOption{Name: "fallback-async-set", URL: "https://probe.invalid/"},
+		FallbackOption{},
+		healthy,
+		[]P.ProxyProvider{provider},
+	)
+	require.NoError(t, err)
+
+	start := time.Now()
+	require.NoError(t, group.Set("slow-dead"))
+	setElapsed := time.Since(start)
+	require.Less(t, setElapsed, 50*time.Millisecond, "Fallback.Set must not block synchronously on 5s URLTest")
+	require.Equal(t, "slow-dead", group.Fixed())
+
+	select {
+	case <-slow.probeStarted:
+	case <-time.After(time.Second):
+		t.Fatal("background URLTest probe never started")
+	}
+
+	closeStart := time.Now()
+	require.NoError(t, group.Close())
+	closeElapsed := time.Since(closeStart)
+	require.Less(t, closeElapsed, 100*time.Millisecond, "Fallback.Close must cancel in-flight Set URLTest immediately")
+
+	select {
+	case <-slow.probeExited:
+	case <-time.After(time.Second):
+		t.Fatal("background URLTest probe did not exit on Close")
+	}
+	gotErr, _ := slow.ctxErrVal.Load().(error)
+	require.ErrorIs(t, gotErr, context.Canceled)
+}
+
+func TestFallbackSetNilProbeCtxFallbackRefreshesSelectionAsynchronously(t *testing.T) {
+	t.Parallel()
+	healthy := &measuredProxy{name: "healthy", alive: true, delay: 20}
+	releaseProbe := make(chan struct{})
+	recovering := &slowFallbackProbeProxy{
+		name:         "recovering",
+		probeStarted: make(chan struct{}),
+		probeExited:  make(chan struct{}),
+	}
+	recovering.probeFn = func(ctx context.Context) (uint16, error) {
+		select {
+		case <-releaseProbe:
+			recovering.alive.Store(true)
+			return 35, nil
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		}
+	}
+
+	provider := &measuredProvider{proxies: []C.Proxy{healthy, recovering}, version: 1}
+	group, err := NewFallback(
+		GroupCommonOption{Name: "fallback-nil-probectx", URL: "https://probe.invalid/"},
+		FallbackOption{},
+		healthy,
+		[]P.ProxyProvider{provider},
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = group.Close() })
+
+	// Explicitly exercise nil probeCtx fallback to context.Background().
+	group.probeMu.Lock()
+	if group.cancelProbes != nil {
+		group.cancelProbes()
+		group.cancelProbes = nil
+	}
+	group.probeCtx = nil
+	group.probeMu.Unlock()
+
+	require.NoError(t, group.Set("recovering"))
+	select {
+	case <-recovering.probeStarted:
+	case <-time.After(time.Second):
+		t.Fatal("background URLTest probe with nil probeCtx did not start")
+	}
+
+	// While recovering is still unverified, Now() serves healthy traffic without blocking.
+	require.Equal(t, "healthy", group.Now())
+
+	close(releaseProbe)
+	select {
+	case <-recovering.probeExited:
+	case <-time.After(time.Second):
+		t.Fatal("background URLTest probe did not finish")
+	}
+
+	require.Eventually(t, func() bool {
+		return group.Now() == "recovering" && group.Fixed() == "recovering"
+	}, time.Second, 5*time.Millisecond)
 }
