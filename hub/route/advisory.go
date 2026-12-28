@@ -39,7 +39,7 @@ func getProxyAdvisory(w http.ResponseWriter, r *http.Request) {
 }
 
 func decodeAdvisory(w http.ResponseWriter, r *http.Request, value any) bool {
-	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16384))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(value); err != nil {
 		render.Status(r, http.StatusBadRequest)

@@ -89,14 +89,48 @@ func isLocalAbortError(callerCtx context.Context, err error) bool {
 	return callerCtx != nil && errors.Is(callerCtx.Err(), context.Canceled) && errors.Is(err, context.Canceled)
 }
 
+const maxSafeDialRetryUnwrapDepth = 8
+
+type safeDialRetryDepthChecker interface {
+	supportsSafeDialRetryAtDepth(depth int) bool
+}
+
 func supportsSafeDialRetry(proxy C.Proxy) bool {
-	if proxy == nil {
+	return supportsSafeDialRetryDepth(proxy, 0)
+}
+
+func supportsSafeDialRetryDepth(proxy C.Proxy, depth int) bool {
+	if proxy == nil || depth >= maxSafeDialRetryUnwrapDepth {
 		return false
+	}
+	if checker, ok := extractSafeDialRetryDepthChecker(proxy); ok {
+		return checker.supportsSafeDialRetryAtDepth(depth + 1)
 	}
 	if r, ok := proxy.(C.SafeDialRetryer); ok {
 		return r.SupportsSafeDialRetry()
 	}
 	return adapterSafeDialRetryFallback(proxy)
+}
+
+func extractSafeDialRetryDepthChecker(proxy C.Proxy) (checker safeDialRetryDepthChecker, ok bool) {
+	if proxy == nil {
+		return nil, false
+	}
+	if c, isChecker := any(proxy).(safeDialRetryDepthChecker); isChecker {
+		return c, true
+	}
+	defer func() {
+		if recover() != nil {
+			checker = nil
+			ok = false
+		}
+	}()
+	adapter := proxy.Adapter()
+	if adapter == nil {
+		return nil, false
+	}
+	checker, ok = adapter.(safeDialRetryDepthChecker)
+	return checker, ok
 }
 
 func adapterSafeDialRetryFallback(proxy C.Proxy) (safe bool) {

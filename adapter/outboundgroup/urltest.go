@@ -4,15 +4,16 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"time"
 
-	"github.com/metacubex/mihomo/common/callback"
-	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/common/singledo"
 	"github.com/metacubex/mihomo/common/utils"
 	C "github.com/metacubex/mihomo/constant"
 	P "github.com/metacubex/mihomo/constant/provider"
 )
+
+var _ C.SafeDialRetryer = (*URLTest)(nil)
 
 const defaultURLTestToleranceMS uint16 = 50
 
@@ -28,6 +29,7 @@ type URLTest struct {
 	tolerance      uint16
 	disableUDP     bool
 	fastNode       C.Proxy
+	lastSwitchAt   time.Time
 	fastSingle     *singledo.Single[C.Proxy]
 }
 
@@ -52,6 +54,12 @@ func (u *URLTest) Set(name string) error {
 
 func (u *URLTest) ForceSet(name string) {
 	u.automaticSelection.setSelected(name)
+	u.automaticSelection.mu.Lock()
+	u.lastSwitchAt = time.Time{}
+	if name == "" {
+		u.fastNode = nil
+	}
+	u.automaticSelection.mu.Unlock()
 	u.fastSingle.Reset()
 }
 
@@ -99,6 +107,9 @@ func (u *URLTest) pickSecondary(primary C.Proxy, requireUDP bool) C.Proxy {
 	}
 	now := time.Now()
 	ignoreQuarantine := !u.breaker.anyNonQuarantinedAlive(proxies, u.testUrl, now)
+	if advised := u.automaticSelection.pickAdvisedSecondary(proxies, u.testUrl, &u.breaker, now, ignoreQuarantine, primary, requireUDP); advised != nil {
+		return advised
+	}
 	var best C.Proxy
 	bestDelay := uint32(urlTestDeadDelay)
 	for _, proxy := range proxies {
@@ -124,33 +135,26 @@ func (u *URLTest) pickSecondary(primary C.Proxy, requireUDP bool) C.Proxy {
 }
 
 // DialContext implements C.ProxyAdapter
-func (u *URLTest) DialContext(ctx context.Context, metadata *C.Metadata) (c C.Conn, err error) {
+func (u *URLTest) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, error) {
 	proxy := u.fast(true)
-	if u.automaticSelection.hasActiveRetryLease() {
-		c, err, proxy = u.automaticSelection.dialWithRecovery(ctx, metadata, proxy, func() []C.Proxy { return u.GetProxies(false) }, u.testUrl)
-		if err == nil {
-			c.AppendToChains(u)
-		} else if !errors.Is(err, errRecoveryInterrupted) {
-			u.onDialFailed(proxyAdapterType(proxy), err, u.healthCheck)
-		}
-
-		if N.NeedHandshake(c) {
-			hooks := u.dialHooks()
-			c = callback.NewHandshakeCallBackConn(c, func(err error) {
-				if err == nil || isHY2RemoteTargetError(err) {
-					u.breaker.recordSuccess(proxy)
-					u.onDialSuccess()
-				} else {
-					hooks.onCandidateFailure(proxy, nil, err)
-					u.onDialFailed(proxyAdapterType(proxy), err, u.healthCheck)
-				}
-			})
-		}
-		return c, err
+	if u.automaticSelection.shouldAbortCanceledRetryDial(ctx, metadata, proxy) {
+		return nil, recoveryInterrupted(ctx.Err())
 	}
-
 	secondary := u.pickSecondary(proxy, false)
 	return dialStaggeredHedged(ctx, metadata, proxy, secondary, u.dialHooks())
+}
+
+// SupportsSafeDialRetry forwards retry-safety verification to the active winner
+// so nested sub-groups preserve safe hedged retries.
+func (u *URLTest) SupportsSafeDialRetry() bool {
+	return u.supportsSafeDialRetryAtDepth(0)
+}
+
+func (u *URLTest) supportsSafeDialRetryAtDepth(depth int) bool {
+	if u == nil || depth >= maxSafeDialRetryUnwrapDepth {
+		return false
+	}
+	return supportsSafeDialRetryDepth(u.fast(false), depth)
 }
 
 // ListenPacketContext implements C.ProxyAdapter
@@ -174,6 +178,10 @@ func (u *URLTest) healthCheck() {
 const (
 	urlTestFailPenaltyMS uint32 = 180
 	urlTestHistoryWindow        = 4
+	urlTestEWMAAlpha            = 0.35
+	urlTestTrendWeight          = 0.4
+	urlTestHystRatio            = 0.15
+	urlTestSwitchDwell          = 15 * time.Second
 	// urlTestHysteria2BiasMS penalizes a probed Hysteria2 sample. Its UDP
 	// 0/1-RTT generate_204 RTT reads lower than relay success, so close samples
 	// prefer other transports. 40ms still leaves a clearly faster HY2 selected.
@@ -200,12 +208,26 @@ func (u *URLTest) effectiveDelay(proxy C.Proxy) uint32 {
 	var recentFailCount uint32
 	minDelay := latest
 	maxDelay := latest
+	ewma := float64(latest)
+	haveEWMA := false
 	// Real probes commit delay history with LastDelay. A Hysteria2 type label
 	// with no history is not a completed sample and keeps its raw RTT.
 	sawProbeHistory := false
 
 	if hp, ok := proxy.(testUrlDelayHistoryProvider); ok {
-		history := hp.DelayHistoryForTestUrl(u.testUrl)
+		fullHistory := hp.DelayHistoryForTestUrl(u.testUrl)
+		for _, entry := range fullHistory {
+			if entry.Delay == 0 || entry.Delay == 0xffff {
+				continue
+			}
+			if !haveEWMA {
+				ewma = float64(entry.Delay)
+				haveEWMA = true
+			} else {
+				ewma = urlTestEWMAAlpha*float64(entry.Delay) + (1.0-urlTestEWMAAlpha)*ewma
+			}
+		}
+		history := fullHistory
 		if len(history) > urlTestHistoryWindow {
 			history = history[len(history)-urlTestHistoryWindow:]
 		}
@@ -233,7 +255,13 @@ func (u *URLTest) effectiveDelay(proxy C.Proxy) uint32 {
 		}
 	}
 
-	effective := uint32(latest) + recentFailCount*urlTestFailPenaltyMS + uint32(maxDelay-minDelay)/2
+	trendPenalty := 0.0
+	if diff := float64(latest) - ewma; diff > 0 {
+		trendPenalty = urlTestTrendWeight * diff
+	}
+	rttScore := uint32(math.Round(ewma + trendPenalty))
+
+	effective := rttScore + recentFailCount*urlTestFailPenaltyMS + uint32(maxDelay-minDelay)/2
 	if sawProbeHistory && proxyAdapterType(proxy) == C.Hysteria2 && effective <= urlTestMaxMeasuredDelay-urlTestHysteria2BiasMS {
 		effective += urlTestHysteria2BiasMS
 	}
@@ -248,6 +276,13 @@ func (u *URLTest) scoredDelay(proxy C.Proxy, now time.Time, ignoreQuarantine boo
 	if base >= urlTestDeadDelay {
 		return urlTestDeadDelay
 	}
+	if prior := u.automaticSelection.priorPenaltyMS(proxy.Name(), now); prior > 0 {
+		if base < urlTestUntestedDelay {
+			base = min(urlTestUntestedDelay-1, base+prior)
+		} else {
+			base += prior
+		}
+	}
 	penalized, quarantined := u.breaker.stateFor(proxy, u.testUrl, now)
 	if quarantined && !ignoreQuarantine {
 		return urlTestQuarantinedDelayBase + base
@@ -259,6 +294,41 @@ func (u *URLTest) scoredDelay(proxy C.Proxy, now time.Time, ignoreQuarantine boo
 		return base + softBreakerSingleFailPenaltyMS
 	}
 	return base
+}
+
+func urlTestHysteresisMargin(toleranceMS uint16, currentScore uint32) uint32 {
+	rel := urlTestHystRatio * float64(currentScore)
+	var relMS uint16
+	if rel >= float64(math.MaxUint16) {
+		relMS = math.MaxUint16
+	} else if rel > 0 {
+		relMS = uint16(rel)
+	}
+	return uint32(max(toleranceMS, relMS))
+}
+
+func (u *URLTest) currentWinnerFailedOrQuarantined(current C.Proxy, now time.Time) bool {
+	if current == nil || !current.AliveForTestUrl(u.testUrl) {
+		return true
+	}
+	penalized, quarantined := u.breaker.stateFor(current, u.testUrl, now)
+	if penalized || quarantined {
+		return true
+	}
+	latest := current.LastDelayForTestUrl(u.testUrl)
+	if latest == 0 || latest == 0xffff {
+		return true
+	}
+	if hp, ok := current.(testUrlDelayHistoryProvider); ok {
+		history := hp.DelayHistoryForTestUrl(u.testUrl)
+		if len(history) > 0 {
+			last := history[len(history)-1]
+			if last.Delay == 0 || last.Delay == 0xffff {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (u *URLTest) fast(touch bool) C.Proxy {
@@ -286,12 +356,12 @@ func (u *URLTest) fast(touch bool) C.Proxy {
 			_, fastQuarantined = u.breaker.stateFor(u.fastNode, u.testUrl, now)
 		}
 		if u.fastNode == nil || !proxyPresent(proxies, u.fastNode) || !u.fastNode.AliveForTestUrl(u.testUrl) || fastQuarantined {
-			if advised := u.automaticSelection.advised(proxies, u.testUrl); advised != nil {
-				_, advQuarantined := u.breaker.stateFor(advised, u.testUrl, now)
-				if ignoreQuarantine || !advQuarantined {
-					u.fastNode = advised
-					return advised, nil
+			if advised := u.automaticSelection.advisedCandidateLocked(proxies, u.testUrl, &u.breaker, now, ignoreQuarantine, nil, false, false); advised != nil {
+				if u.fastNode != nil && u.fastNode.Name() != advised.Name() {
+					u.lastSwitchAt = now
 				}
+				u.fastNode = advised
+				return advised, nil
 			}
 		}
 
@@ -313,10 +383,42 @@ func (u *URLTest) fast(touch bool) C.Proxy {
 				fast = proxy
 				minDelay = delay
 			}
-
 		}
-		// tolerance
-		if u.fastNode == nil || fastNotExist || !u.fastNode.AliveForTestUrl(u.testUrl) || u.scoredDelay(u.fastNode, now, ignoreQuarantine) > minDelay+uint32(u.tolerance) {
+
+		if u.fastNode == nil || fastNotExist || !u.fastNode.AliveForTestUrl(u.testUrl) || fastQuarantined {
+			if u.fastNode != nil && u.fastNode.Name() != fast.Name() {
+				u.lastSwitchAt = now
+			}
+			u.fastNode = fast
+			return u.fastNode, nil
+		}
+
+		if u.fastNode.Name() == fast.Name() {
+			u.fastNode = fast
+			return u.fastNode, nil
+		}
+
+		currentScore := u.scoredDelay(u.fastNode, now, ignoreQuarantine)
+		if u.currentWinnerFailedOrQuarantined(u.fastNode, now) {
+			if currentScore > minDelay {
+				// Only stamp 15s dwell on hard failures/quarantine; a 1-strike 8s
+				// soft-breaker penalty is temporary probation and must not lock out
+				// the 8s probation retry for 15s.
+				if !u.fastNode.AliveForTestUrl(u.testUrl) || fastQuarantined {
+					u.lastSwitchAt = now
+				} else {
+					u.lastSwitchAt = time.Time{}
+				}
+				u.fastNode = fast
+			}
+			return u.fastNode, nil
+		}
+
+		if !u.lastSwitchAt.IsZero() && now.Sub(u.lastSwitchAt) < urlTestSwitchDwell {
+			return u.fastNode, nil
+		}
+		if currentScore > minDelay+urlTestHysteresisMargin(u.tolerance, currentScore) {
+			u.lastSwitchAt = now
 			u.fastNode = fast
 		}
 		return u.fastNode, nil

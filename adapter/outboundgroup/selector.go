@@ -157,6 +157,21 @@ func (s *Selector) RetireSelection() {
 	s.selectionRetired = true
 }
 
+var _ C.SafeDialRetryer = (*Selector)(nil)
+
+// SupportsSafeDialRetry forwards retry-safety verification to the currently
+// selected member so nested sub-groups preserve safe hedged retries.
+func (s *Selector) SupportsSafeDialRetry() bool {
+	return s.supportsSafeDialRetryAtDepth(0)
+}
+
+func (s *Selector) supportsSafeDialRetryAtDepth(depth int) bool {
+	if s == nil || depth >= maxSafeDialRetryUnwrapDepth {
+		return false
+	}
+	return supportsSafeDialRetryDepth(s.selectedProxy(false), depth)
+}
+
 // Unwrap implements C.ProxyAdapter
 func (s *Selector) Unwrap(metadata *C.Metadata, touch bool) C.Proxy {
 	return s.selectedProxy(touch)

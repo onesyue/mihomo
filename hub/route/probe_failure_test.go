@@ -2,14 +2,20 @@ package route
 
 import (
 	"context"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"net"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
+	"github.com/metacubex/mihomo/common/probestage"
 	"github.com/metacubex/mihomo/component/resolver"
 	"github.com/metacubex/mihomo/dns"
+
+	"github.com/metacubex/quic-go"
 )
 
 func TestClassifyProbeFailureDNSDoesNotCopyTheName(t *testing.T) {
@@ -46,5 +52,102 @@ func TestClassifyProbeFailureDNSDoesNotCopyTheName(t *testing.T) {
 		if strings.Contains(got, secret) || strings.Contains(got, "no such host") {
 			t.Fatalf("stage copied the error: %q", got)
 		}
+	}
+}
+
+func TestClassifyProbeTraceFailureWaterfallAndProtocolHeuristics(t *testing.T) {
+	const secret = "secret-entry.example.invalid"
+
+	makeTrace := func(fn func(context.Context)) *probestage.Trace {
+		ctx, tr := probestage.New(context.Background())
+		if fn != nil {
+			fn(ctx)
+		}
+		return tr
+	}
+
+	cases := []struct {
+		name         string
+		trace        *probestage.Trace
+		err          error
+		statusFailed bool
+		want         string
+	}{
+		{
+			name:  "waterfall_dns_phase",
+			trace: makeTrace(func(ctx context.Context) { probestage.BeginDNS(ctx) }),
+			err:   context.DeadlineExceeded,
+			want:  "dns",
+		},
+		{
+			name: "waterfall_connect_phase_timeout",
+			trace: makeTrace(func(ctx context.Context) {
+				probestage.EndDNS(ctx, 4*time.Millisecond)
+				probestage.BeginConnect(ctx)
+			}),
+			err:  context.DeadlineExceeded,
+			want: "tcp_connect",
+		},
+		{
+			name: "waterfall_connect_phase_quic_crypto_error_maps_to_tls_handshake",
+			trace: makeTrace(func(ctx context.Context) {
+				probestage.EndDNS(ctx, 2*time.Millisecond)
+				probestage.BeginConnect(ctx)
+			}),
+			err:  &quic.TransportError{ErrorCode: quic.TransportErrorCode(0x12a)},
+			want: "tls_handshake",
+		},
+		{
+			name: "waterfall_tls_phase_timeout",
+			trace: makeTrace(func(ctx context.Context) {
+				probestage.EndDNS(ctx, 2*time.Millisecond)
+				probestage.EndConnect(ctx, 18*time.Millisecond)
+				probestage.BeginTLS(ctx)
+			}),
+			err:  context.DeadlineExceeded,
+			want: "tls_handshake",
+		},
+		{
+			name: "waterfall_ttfb_phase_timeout",
+			trace: makeTrace(func(ctx context.Context) {
+				probestage.EndDNS(ctx, 2*time.Millisecond)
+				probestage.EndConnect(ctx, 18*time.Millisecond)
+				probestage.EndTLS(ctx, 22*time.Millisecond)
+				probestage.BeginTTFB(ctx)
+			}),
+			err:  context.DeadlineExceeded,
+			want: "target_response",
+		},
+		{
+			name:         "unexpected_http_status_without_err",
+			trace:        nil,
+			err:          nil,
+			statusFailed: true,
+			want:         "target_response",
+		},
+		{
+			name:  "x509_hostname_error_never_leaks_host",
+			trace: nil,
+			err:   x509.HostnameError{Certificate: &x509.Certificate{}, Host: secret},
+			want:  "tls_handshake",
+		},
+		{
+			name:  "syscall_econnrefused_maps_to_tcp_connect",
+			trace: nil,
+			err:   fmt.Errorf("dial %s: %w", secret, syscall.ECONNREFUSED),
+			want:  "tcp_connect",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := classifyProbeTraceFailure(tc.trace, tc.err, tc.statusFailed)
+			if got != tc.want {
+				t.Fatalf("got %q, want %q", got, tc.want)
+			}
+			if strings.Contains(got, secret) {
+				t.Fatalf("leaked host in failure_stage: %q", got)
+			}
+		})
 	}
 }

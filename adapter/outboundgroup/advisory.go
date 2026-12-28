@@ -6,13 +6,18 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/metacubex/mihomo/common/utils"
 	C "github.com/metacubex/mihomo/constant"
 )
 
-const MaxAdvisoryTTL = 90 * time.Second
+const (
+	MaxAdvisoryTTL            = 90 * time.Second
+	MaxAdvisoryPriorPenaltyMS = uint16(2000)
+	maxAdvisoryPriorEntries   = 256
+)
 
 var (
 	ErrAdvisoryRevision      = errors.New("automatic group revision changed")
@@ -27,12 +32,18 @@ var (
 // caller-provided context binding. The core does not infer a physical network
 // generation or treat the scope as evidence of path quality.
 type AdvisoryLease struct {
-	Revision           string   `json:"revision"`
-	Scope              string   `json:"scope"`
-	Candidates         []string `json:"candidates"`
-	ExpiresAt          int64    `json:"expires_at"`
-	Retry              bool     `json:"retry"`
-	ExpectedGeneration uint64   `json:"expected_generation"`
+	Revision           string            `json:"revision"`
+	Scope              string            `json:"scope"`
+	Candidates         []string          `json:"candidates"`
+	PriorPenaltyMS     map[string]uint16 `json:"prior_penalty_ms,omitempty"`
+	ExpiresAt          int64             `json:"expires_at"`
+	Retry              bool              `json:"retry"`
+	ExpectedGeneration uint64            `json:"expected_generation"`
+}
+
+type advisoryPriorSnapshot struct {
+	expiresAt int64
+	penalties map[string]uint16
 }
 
 type AdvisoryStatus struct {
@@ -57,6 +68,7 @@ type automaticSelection struct {
 	manual       bool
 	lease        *AdvisoryLease
 	members      []C.Proxy
+	priorSnap    atomic.Pointer[advisoryPriorSnapshot]
 	incumbent    C.Proxy
 	retryEnabled bool
 	retired      bool
@@ -86,6 +98,7 @@ func (s *automaticSelection) invalidateLeaseLocked() {
 	}
 	s.leaseContext = nil
 	s.lease, s.members = nil, nil
+	s.priorSnap.Store(nil)
 }
 
 // RetireAdvisory is called at proxy publication when this group is replaced.
@@ -111,9 +124,32 @@ func (s *automaticSelection) advisory() AdvisoryStatus {
 	if s.active(time.Now()) {
 		status.AdvisoryLease = *s.lease
 		status.Candidates = append([]string(nil), s.lease.Candidates...)
+		status.PriorPenaltyMS = clonePriorPenaltyMap(s.lease.PriorPenaltyMS)
 		status.Active = true
 	}
 	return status
+}
+
+func clonePriorPenaltyMap(src map[string]uint16) map[string]uint16 {
+	if len(src) == 0 {
+		return nil
+	}
+	dst := make(map[string]uint16, len(src))
+	for k, v := range src {
+		dst[k] = v
+	}
+	return dst
+}
+
+func (s *automaticSelection) priorPenaltyMS(name string, now time.Time) uint32 {
+	if s == nil || name == "" {
+		return 0
+	}
+	snap := s.priorSnap.Load()
+	if snap == nil || !now.Before(time.Unix(snap.expiresAt, 0)) {
+		return 0
+	}
+	return uint32(snap.penalties[name])
 }
 
 func (s *automaticSelection) active(now time.Time) bool {
@@ -173,7 +209,24 @@ func (s *automaticSelection) setAdvisory(ctx context.Context, lease AdvisoryLeas
 		}
 		members = append(members, member)
 	}
+	if len(lease.PriorPenaltyMS) > maxAdvisoryPriorEntries {
+		return errors.New("advisory prior_penalty_ms exceeds maximum entries")
+	}
+	var normalizedPriors map[string]uint16
+	if len(lease.PriorPenaltyMS) > 0 {
+		normalizedPriors = make(map[string]uint16, len(lease.PriorPenaltyMS))
+		for name, penalty := range lease.PriorPenaltyMS {
+			if name == "" {
+				return errors.New("invalid advisory prior_penalty_ms key")
+			}
+			if penalty > MaxAdvisoryPriorPenaltyMS {
+				penalty = MaxAdvisoryPriorPenaltyMS
+			}
+			normalizedPriors[name] = penalty
+		}
+	}
 	lease.Candidates = append([]string(nil), lease.Candidates...)
+	lease.PriorPenaltyMS = normalizedPriors
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -181,6 +234,12 @@ func (s *automaticSelection) setAdvisory(ctx context.Context, lease AdvisoryLeas
 	s.invalidateLeaseLocked()
 	if lease.Retry {
 		s.leaseContext, s.cancelLease = context.WithDeadline(context.WithoutCancel(ctx), expires)
+	}
+	if len(normalizedPriors) > 0 {
+		s.priorSnap.Store(&advisoryPriorSnapshot{
+			expiresAt: lease.ExpiresAt,
+			penalties: normalizedPriors,
+		})
 	}
 	s.lease, s.members = &lease, members
 	return nil
@@ -212,25 +271,89 @@ func (s *automaticSelection) clearAdvisory(revision, scope string, expectedGener
 	return ErrAdvisoryGeneration
 }
 
-// advised returns only the original live member objects. A provider replacing
-// an object with the same name cannot inherit evidence for its predecessor.
-// The caller holds s.mu and already checked that its incumbent is unavailable.
-func (s *automaticSelection) advised(proxies []C.Proxy, testURL string) C.Proxy {
-	if !s.active(time.Now()) {
+// advisedCandidateLocked returns only original live measured member objects,
+// skipping quarantined/excluded candidates and preferring unpenalized members
+// with the lowest external prior_penalty_ms.
+func (s *automaticSelection) advisedCandidateLocked(
+	proxies []C.Proxy,
+	testURL string,
+	breaker *passiveCircuitBreaker,
+	now time.Time,
+	ignoreQuarantine bool,
+	exclude C.Proxy,
+	requireUDP bool,
+	requireSafeRetry bool,
+) C.Proxy {
+	if !s.active(now) {
 		return nil
 	}
+	eligible := func(member C.Proxy) bool {
+		if member == nil {
+			return false
+		}
+		if exclude != nil && (member == exclude || member.Name() == exclude.Name()) {
+			return false
+		}
+		if !proxyPresent(proxies, member) || !member.AliveForTestUrl(testURL) {
+			return false
+		}
+		delay := member.LastDelayForTestUrl(testURL)
+		if delay == 0 || delay == 65535 {
+			return false
+		}
+		if requireUDP && !proxySupportsUDP(member) {
+			return false
+		}
+		if requireSafeRetry && !supportsSafeDialRetry(member) {
+			return false
+		}
+		return true
+	}
+
+	var bestClean C.Proxy
+	bestCleanPrior := uint32(0xffffffff)
+	var bestNonQuarantined C.Proxy
+	bestNonQuarantinedPrior := uint32(0xffffffff)
+	var bestFailOpen C.Proxy
+	bestFailOpenPrior := uint32(0xffffffff)
+
 	for _, member := range s.members {
-		for _, p := range proxies {
-			if p != member {
-				continue
+		if !eligible(member) {
+			continue
+		}
+		prior := s.priorPenaltyMS(member.Name(), now)
+		penalized, quarantined := false, false
+		if breaker != nil {
+			penalized, quarantined = breaker.stateFor(member, testURL, now)
+		}
+		if !penalized && !quarantined {
+			if bestClean == nil || prior < bestCleanPrior {
+				bestClean = member
+				bestCleanPrior = prior
 			}
-			delay := p.LastDelayForTestUrl(testURL)
-			if p.AliveForTestUrl(testURL) && delay > 0 && delay < 65535 {
-				return p
+			continue
+		}
+		if !quarantined {
+			if bestNonQuarantined == nil || prior < bestNonQuarantinedPrior {
+				bestNonQuarantined = member
+				bestNonQuarantinedPrior = prior
+			}
+			continue
+		}
+		if ignoreQuarantine {
+			if bestFailOpen == nil || prior < bestFailOpenPrior {
+				bestFailOpen = member
+				bestFailOpenPrior = prior
 			}
 		}
 	}
-	return nil
+	if bestClean != nil {
+		return bestClean
+	}
+	if bestNonQuarantined != nil {
+		return bestNonQuarantined
+	}
+	return bestFailOpen
 }
 
 func proxyPresent(proxies []C.Proxy, member C.Proxy) bool {
@@ -259,9 +382,15 @@ func (u *URLTest) SetAdvisory(ctx context.Context, lease AdvisoryLease) error {
 	if err := u.automaticSelection.setAdvisory(ctx, lease, u.GetProxies(false)); err != nil {
 		return err
 	}
+	if len(lease.PriorPenaltyMS) > 0 {
+		u.automaticSelection.mu.Lock()
+		u.lastSwitchAt = time.Time{}
+		u.automaticSelection.mu.Unlock()
+	}
 	u.fastSingle.Reset()
 	return nil
 }
+
 func (u *URLTest) ClearAdvisory(revision, scope string, expectedGeneration uint64) error {
 	if err := u.automaticSelection.clearAdvisory(revision, scope, expectedGeneration); err != nil {
 		return err
@@ -276,6 +405,7 @@ func (f *Fallback) SetAdvisory(ctx context.Context, lease AdvisoryLease) error {
 	}
 	return f.automaticSelection.setAdvisory(ctx, lease, f.GetProxies(false))
 }
+
 func (f *Fallback) ClearAdvisory(revision, scope string, expectedGeneration uint64) error {
 	return f.automaticSelection.clearAdvisory(revision, scope, expectedGeneration)
 }

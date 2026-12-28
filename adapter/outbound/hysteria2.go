@@ -13,7 +13,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/metacubex/mihomo/common/dialattempt"
 	N "github.com/metacubex/mihomo/common/net"
+	"github.com/metacubex/mihomo/common/probestage"
 	"github.com/metacubex/mihomo/common/utils"
 	"github.com/metacubex/mihomo/component/ca"
 	"github.com/metacubex/mihomo/component/resolver"
@@ -31,8 +33,10 @@ import (
 	"github.com/metacubex/tls"
 )
 
-const minHopInterval = 5
-const defaultHopInterval = 30
+const (
+	minHopInterval     = 5
+	defaultHopInterval = 30
+)
 
 // hy2QuicInitialPacketSize caps QUIC datagrams below cloud relay NICs with
 // eth0 maxmtu 1450 and PPPoE 1492 links even after outer Salamander/Gecko
@@ -162,9 +166,11 @@ func clampHY2ReceiveWindowsForGOOS(goos string, cfg *quic.Config) {
 
 var errHY2TransportReset = errors.New("network changed")
 
-var _ C.TransportResetter = (*Hysteria2)(nil)
-var _ C.TransportPrewarmer = (*Hysteria2)(nil)
-var _ C.SafeDialRetryer = (*Hysteria2)(nil)
+var (
+	_ C.TransportResetter  = (*Hysteria2)(nil)
+	_ C.TransportPrewarmer = (*Hysteria2)(nil)
+	_ C.SafeDialRetryer    = (*Hysteria2)(nil)
+)
 
 // Hy2PortHops returns the cumulative lock-free count of Hysteria2 zero-drop
 // reactive local/remote UDP port hot-rebinds.
@@ -195,6 +201,59 @@ type Hysteria2 struct {
 	watcherMu               sync.Mutex
 	watcherWG               sync.WaitGroup
 	closed                  bool
+
+	probeTraceMu     sync.Mutex
+	probeWaiters     []*probestage.Trace
+	activeOfferTrace *probestage.Trace
+}
+
+func (h *Hysteria2) attachProbeTrace(ctx context.Context) func() {
+	callerTrace := probestage.FromContext(ctx)
+	if h == nil || callerTrace == nil {
+		return nil
+	}
+	h.probeTraceMu.Lock()
+	h.probeWaiters = append(h.probeWaiters, callerTrace)
+	if h.activeOfferTrace != nil {
+		h.activeOfferTrace.Mirror(callerTrace)
+	}
+	h.probeTraceMu.Unlock()
+	return func() {
+		h.probeTraceMu.Lock()
+		for i, w := range h.probeWaiters {
+			if w == callerTrace {
+				h.probeWaiters = append(h.probeWaiters[:i], h.probeWaiters[i+1:]...)
+				break
+			}
+		}
+		offerTrace := h.activeOfferTrace
+		h.probeTraceMu.Unlock()
+		if offerTrace != nil {
+			offerTrace.StopMirroring(callerTrace)
+		}
+	}
+}
+
+func (h *Hysteria2) beginOfferProbeTrace(ctx context.Context) (context.Context, func()) {
+	dialCtx, offerTrace := probestage.New(ctx)
+	h.probeTraceMu.Lock()
+	h.activeOfferTrace = offerTrace
+	waiters := append([]*probestage.Trace(nil), h.probeWaiters...)
+	h.probeTraceMu.Unlock()
+	for _, w := range waiters {
+		offerTrace.Mirror(w)
+	}
+	return dialCtx, func() {
+		h.probeTraceMu.Lock()
+		if h.activeOfferTrace == offerTrace {
+			h.activeOfferTrace = nil
+		}
+		currentWaiters := append([]*probestage.Trace(nil), h.probeWaiters...)
+		h.probeTraceMu.Unlock()
+		for _, w := range currentWaiters {
+			offerTrace.StopMirroring(w)
+		}
+	}
 }
 
 // SupportsSafeDialRetry reports whether DialContext establishes the QUIC
@@ -608,11 +667,17 @@ type Hysteria2RealmOption struct {
 func (h *Hysteria2) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.Conn, err error) {
 	h.maybeReactivePortHop(h.activeQuicConn.Load())
 	h.evictStaleQUICConn()
+	if detach := h.attachProbeTrace(ctx); detach != nil {
+		defer detach()
+	}
 	ctxAliveBeforeDial := ctx.Err() == nil
 	c, err := h.client.DialConn(ctx, M.ParseSocksaddrHostPort(metadata.String(), metadata.DstPort))
 	if err != nil {
 		h.evictStaleQUICConn()
 		h.maybeEvictServerDNSOnDialFailure(ctxAliveBeforeDial, ctx, err)
+		if h.SupportsSafeDialRetry() {
+			err = dialattempt.BeforeApplicationData(err)
+		}
 		return nil, err
 	}
 	return NewConn(newHY2HandshakeStreamConn(c, h, h.activeQuicConn.Load(), h.effectiveDeadPathTimeout()), h), nil
@@ -620,19 +685,32 @@ func (h *Hysteria2) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.
 
 func (h *Hysteria2) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (_ C.PacketConn, err error) {
 	if err = h.ResolveUDP(ctx, metadata); err != nil {
+		if h.SupportsSafeDialRetry() {
+			err = dialattempt.BeforeApplicationData(err)
+		}
 		return nil, err
 	}
 	h.maybeReactivePortHop(h.activeQuicConn.Load())
 	h.evictStaleQUICConn()
+	if detach := h.attachProbeTrace(ctx); detach != nil {
+		defer detach()
+	}
 	ctxAliveBeforeDial := ctx.Err() == nil
 	pc, err := h.client.ListenPacket(ctx)
 	if err != nil {
 		h.evictStaleQUICConn()
 		h.maybeEvictServerDNSOnDialFailure(ctxAliveBeforeDial, ctx, err)
+		if h.SupportsSafeDialRetry() {
+			err = dialattempt.BeforeApplicationData(err)
+		}
 		return nil, err
 	}
 	if pc == nil {
-		return nil, errors.New("packetConn is nil")
+		err = errors.New("packetConn is nil")
+		if h.SupportsSafeDialRetry() {
+			err = dialattempt.BeforeApplicationData(err)
+		}
+		return nil, err
 	}
 	return NewPacketConn(N.NewThreadSafePacketConn(pc), h), nil
 }
@@ -837,7 +915,9 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
 		ServerAddress:      M.ParseSocksaddr(addr),
 		PacketListener:     packetListener,
 		QuicDialer: qtls.QuicDialerFunc(func(ctx context.Context, addr string, dialer qtls.PacketDialer, tlsCfg *tls.Config, cfg *quic.Config, early bool) (net.PacketConn, *quic.Conn, error) {
-			err := echConfig.ClientHandle(ctx, tlsCfg)
+			dialCtx, endOfferTrace := outbound.beginOfferProbeTrace(ctx)
+			defer endOfferTrace()
+			err := echConfig.ClientHandle(dialCtx, tlsCfg)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -860,7 +940,7 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
 				clampHY2ReceiveWindowsForGOOS(runtime.GOOS, cloned)
 				dialCfg = cloned
 			}
-			pc, qc, err := common.DialQuic(ctx, addr, outbound.DialOptions(), wrappedDialer, tlsCfg, dialCfg, common.DialQuicOption{Early: early})
+			pc, qc, err := common.DialQuic(dialCtx, addr, outbound.DialOptions(), wrappedDialer, tlsCfg, dialCfg, common.DialQuicOption{Early: early})
 			if err == nil && qc != nil {
 				outbound.lastReactiveHopUnixNano.Store(0)
 				outbound.reactiveWatcherIdle.Store(false)

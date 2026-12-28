@@ -6,6 +6,7 @@ import (
 	"net"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/metacubex/http"
@@ -54,7 +55,7 @@ func TestURLTestEffectiveDelayPenalizesPacketLossAndJitter(t *testing.T) {
 	require.Equal(t, uint32(60), group.effectiveDelay(stable))
 	require.Equal(t, "stable-60ms", group.Now(), "stable 0%%-loss 60ms node must beat 50%%-loss 35ms node")
 
-	// 2) High-jitter node (latest=45ms, spike=305ms -> 45 + (305-45)/2 = 175ms)
+	// 2) High-jitter node (samples=[45, 305, 50, 45], round(ewma=84.585)=85 + (305-45)/2=130 -> 215ms)
 	//    vs low-jitter 65ms node ([64, 66, 65, 65] -> 65 + (66-64)/2 = 66ms).
 	jittery := &historyMeasuredProxy{
 		measuredProxy: &measuredProxy{name: "jittery-45ms", delay: 45, alive: true},
@@ -65,7 +66,7 @@ func TestURLTestEffectiveDelayPenalizesPacketLossAndJitter(t *testing.T) {
 		history:       delaysToHistory(64, 66, 65, 65),
 	}
 	jitterGroup, _ := measuredGroup(t, []C.Proxy{jittery, solid})
-	require.Equal(t, uint32(175), jitterGroup.effectiveDelay(jittery))
+	require.Equal(t, uint32(215), jitterGroup.effectiveDelay(jittery))
 	require.Equal(t, uint32(66), jitterGroup.effectiveDelay(solid))
 	require.Equal(t, "solid-65ms", jitterGroup.Now(), "low-jitter 65ms node must beat spikey 45..305ms node")
 
@@ -230,4 +231,106 @@ func TestURLTestHysteria2ReliabilityBias(t *testing.T) {
 	require.Less(t, clampGroup.effectiveDelay(extreme), clampGroup.effectiveDelay(untested))
 	require.Less(t, clampGroup.effectiveDelay(untested), clampGroup.effectiveDelay(dead))
 	require.Equal(t, "hy2-extreme", clampGroup.Now())
+}
+
+func TestURLTestEWMATrendAndAdvisoryPriorPenaltyTableDriven(t *testing.T) {
+	t.Run("ewma_and_positive_degradation_trend_table", func(t *testing.T) {
+		tests := []struct {
+			name    string
+			samples []uint16
+			latest  uint16
+			want    uint32
+		}{
+			{
+				name:    "steady_samples_zero_trend",
+				samples: []uint16{80, 80, 80, 80},
+				latest:  80,
+				want:    80,
+			},
+			{
+				// ewma: 50 -> 50 -> 50 -> 0.35*250+0.65*50 = 120.0
+				// trend: 0.4 * (250 - 120.0) = 52.0 => rttScore = 172
+				// jitter (last 4): (250 - 50)/2 = 100 => 172 + 100 = 272
+				name:    "sudden_upward_spike_adds_degradation_trend_penalty",
+				samples: []uint16{50, 50, 50, 250},
+				latest:  250,
+				want:    272,
+			},
+			{
+				// ewma: 200 -> 200 -> 200 -> 0.35*50+0.65*200 = 147.5 (zero positive trend) => rttScore = 148
+				// jitter (last 4): (200 - 50)/2 = 75 => 148 + 75 = 223 (dampens single lucky low packet!)
+				name:    "single_lucky_low_sample_dampened_by_ewma",
+				samples: []uint16{200, 200, 200, 50},
+				latest:  50,
+				want:    223,
+			},
+			{
+				// 8-sample series exercises full rolling EWMA beyond 4-sample fail/jitter window:
+				// [200, 200, 200, 200, 60, 60, 60, 60]:
+				// ewma after 4x200 = 200
+				// s5(60): 151.0 -> s6(60): 119.15 -> s7(60): 98.4475 -> s8(60): 84.990875 => round=85
+				// trailing 4 window [60,60,60,60]: fails=0, jitter=0 => effective=85
+				name:    "multi_window_ewma_remembers_prior_congestion_tail",
+				samples: []uint16{200, 200, 200, 200, 60, 60, 60, 60},
+				latest:  60,
+				want:    85,
+			},
+		}
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				node := &historyMeasuredProxy{
+					measuredProxy: &measuredProxy{name: tc.name, delay: tc.latest, alive: true},
+					history:       delaysToHistory(tc.samples...),
+				}
+				group, _ := measuredGroup(t, []C.Proxy{node})
+				require.Equal(t, tc.want, group.effectiveDelay(node))
+			})
+		}
+	})
+
+	t.Run("prior_penalty_ms_steers_urltest_and_fallback_and_clamps_to_2000ms", func(t *testing.T) {
+		for _, kind := range []string{"url-test", "fallback"} {
+			t.Run(kind, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					fastPeakDegraded := newAdvisoryMember("hk-evening-congested", 35)
+					cleanCarrier := newAdvisoryMember("sg-carrier-clean", 90)
+					heavyPenalized := newAdvisoryMember("jp-overloaded", 40)
+
+					group, _ := newAdvisoryGroup(t, kind, fastPeakDegraded, cleanCarrier, heavyPenalized)
+					require.Equal(t, "hk-evening-congested", group.Now())
+
+					lease := advisoryLease(group, "sg-carrier-clean")
+					lease.PriorPenaltyMS = map[string]uint16{
+						"hk-evening-congested": 600,
+						"jp-overloaded":        5000, // must clamp to 2000ms
+					}
+					require.NoError(t, group.SetAdvisory(t.Context(), lease))
+
+					status := group.Advisory()
+					require.True(t, status.Active)
+					require.Equal(t, uint16(600), status.PriorPenaltyMS["hk-evening-congested"])
+					require.Equal(t, MaxAdvisoryPriorPenaltyMS, status.PriorPenaltyMS["jp-overloaded"])
+
+					if u, ok := group.(*URLTest); ok {
+						now := time.Now()
+						require.Equal(t, uint32(635), u.scoredDelay(fastPeakDegraded, now, false))
+						require.Equal(t, uint32(90), u.scoredDelay(cleanCarrier, now, false))
+						require.Equal(t, uint32(2040), u.scoredDelay(heavyPenalized, now, false))
+					}
+
+					// Both URLTest and Fallback must steer away from hk-evening-congested to sg-carrier-clean!
+					require.Equal(t, "sg-carrier-clean", group.Now())
+
+					// Expiring the advisory lease restores neutral prior scoring automatically.
+					time.Sleep(61 * time.Second)
+					resetAdvisorySelection(group)
+					if u, ok := group.(*URLTest); ok {
+						// Also past 15s dwell window (>61s), so hk-evening-congested (35ms) reclaims winner.
+						require.Equal(t, uint32(35), u.scoredDelay(fastPeakDegraded, time.Now(), false))
+					}
+					require.Equal(t, "hk-evening-congested", group.Now())
+				})
+			})
+		}
+	})
 }

@@ -20,9 +20,7 @@ import (
 	"github.com/metacubex/http"
 )
 
-var (
-	SwitchProxiesCallback func(sGroup string, sProxy string)
-)
+var SwitchProxiesCallback func(sGroup string, sProxy string)
 
 func proxyRouter() http.Handler {
 	r := chi.NewRouter()
@@ -221,46 +219,63 @@ func getProxyDelay(w http.ResponseWriter, r *http.Request) {
 	ctx, stages := probestage.New(ctx)
 	delay, err := proxy.URLTest(ctx, url, expectedStatus)
 	if err != nil || delay == 0 || ctx.Err() != nil {
-		w.Header().Set("X-Yue-Probe-Failure-Stage", classifyProbeFailure(stages.FailureStage(), err))
-	}
-	if ctx.Err() != nil {
-		render.Status(r, http.StatusGatewayTimeout)
-		render.JSON(w, r, ErrRequestTimeout)
-		return
-	}
-
-	if err != nil || delay == 0 {
-		render.Status(r, http.StatusServiceUnavailable)
-		if err != nil && delay != 0 {
-			render.JSON(w, r, err)
-		} else {
-			render.JSON(w, r, newError("An error occurred in the delay test"))
+		failureStage := classifyProbeTraceFailure(stages, err, delay == 0)
+		w.Header().Set("X-Yue-Probe-Failure-Stage", failureStage)
+		if ctx.Err() != nil {
+			render.Status(r, http.StatusGatewayTimeout)
+			resp := render.M{
+				"message":       ErrRequestTimeout.Message,
+				"failure_stage": failureStage,
+			}
+			appendWaterfallFields(resp, stages)
+			render.JSON(w, r, resp)
+			return
 		}
+
+		render.Status(r, http.StatusServiceUnavailable)
+		msg := "An error occurred in the delay test"
+		if err != nil && delay != 0 {
+			var httpErr *HTTPError
+			if errors.As(err, &httpErr) && httpErr.Message != "" {
+				msg = httpErr.Message
+			}
+		}
+		resp := render.M{
+			"message":       msg,
+			"failure_stage": failureStage,
+		}
+		appendWaterfallFields(resp, stages)
+		render.JSON(w, r, resp)
 		return
 	}
 
 	resp := render.M{
 		"delay": delay,
 	}
-	if stages.HasWaterfall() {
-		wf := stages.Waterfall()
-		if wf.DNSMS != nil {
-			resp["dns_ms"] = *wf.DNSMS
-		}
-		if wf.ConnectMS != nil {
-			resp["connect_ms"] = *wf.ConnectMS
-		}
-		if wf.TLSMS != nil {
-			resp["tls_ms"] = *wf.TLSMS
-		}
-		if wf.TTFBMS != nil {
-			resp["ttfb_ms"] = *wf.TTFBMS
-		}
-		if wf.TotalMS != nil {
-			resp["total_ms"] = *wf.TotalMS
-		}
-	}
+	appendWaterfallFields(resp, stages)
 	render.JSON(w, r, resp)
+}
+
+func appendWaterfallFields(resp render.M, stages *probestage.Trace) {
+	if stages == nil || !stages.HasWaterfall() {
+		return
+	}
+	wf := stages.Waterfall()
+	if wf.DNSMS != nil {
+		resp["dns_ms"] = *wf.DNSMS
+	}
+	if wf.ConnectMS != nil {
+		resp["connect_ms"] = *wf.ConnectMS
+	}
+	if wf.TLSMS != nil {
+		resp["tls_ms"] = *wf.TLSMS
+	}
+	if wf.TTFBMS != nil {
+		resp["ttfb_ms"] = *wf.TTFBMS
+	}
+	if wf.TotalMS != nil {
+		resp["total_ms"] = *wf.TotalMS
+	}
 }
 
 func unfixedProxy(w http.ResponseWriter, r *http.Request) {

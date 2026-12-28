@@ -44,11 +44,15 @@ func testAdvisoryRoutesBindGroupRevisionAndScope(t *testing.T, groupName string)
 	require.NoError(t, json.Unmarshal(get.Body.Bytes(), &status))
 	require.NotEmpty(t, status.Revision)
 	require.False(t, status.Active)
-	lease := outboundgroup.AdvisoryLease{Revision: status.Revision, Scope: "profile-network-1", ExpectedGeneration: status.Generation, Candidates: []string{"member"}, ExpiresAt: time.Now().Add(60 * time.Second).Unix()}
+	lease := outboundgroup.AdvisoryLease{Revision: status.Revision, Scope: "profile-network-1", ExpectedGeneration: status.Generation, Candidates: []string{"member"}, PriorPenaltyMS: map[string]uint16{"member": 450, "clamped-peer": 5000}, ExpiresAt: time.Now().Add(60 * time.Second).Unix()}
 	body, err := json.Marshal(lease)
 	require.NoError(t, err)
 	put := reachDo(t, router, http.MethodPut, routePath, string(body))
 	require.Equal(t, http.StatusOK, put.Code, put.Body.String())
+	var putStatus outboundgroup.AdvisoryStatus
+	require.NoError(t, json.Unmarshal(put.Body.Bytes(), &putStatus))
+	require.Equal(t, uint16(450), putStatus.PriorPenaltyMS["member"])
+	require.Equal(t, outboundgroup.MaxAdvisoryPriorPenaltyMS, putStatus.PriorPenaltyMS["clamped-peer"])
 	clearBody := `{"revision":"` + status.Revision + `","scope":"another-scope"}`
 	require.Equal(t, http.StatusConflict, reachDo(t, router, http.MethodDelete, routePath, clearBody).Code)
 	require.True(t, group.Advisory().Active)

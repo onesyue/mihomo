@@ -6,12 +6,12 @@ import (
 	"errors"
 	"time"
 
-	"github.com/metacubex/mihomo/common/callback"
-	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/common/utils"
 	C "github.com/metacubex/mihomo/constant"
 	P "github.com/metacubex/mihomo/constant/provider"
 )
+
+var _ C.SafeDialRetryer = (*Fallback)(nil)
 
 type FallbackOption struct{}
 
@@ -78,6 +78,9 @@ func (f *Fallback) pickSecondary(primary C.Proxy, requireUDP bool) C.Proxy {
 	}
 	now := time.Now()
 	ignoreQuarantine := !f.breaker.anyNonQuarantinedAlive(proxies, f.testUrl, now)
+	if advised := f.automaticSelection.pickAdvisedSecondary(proxies, f.testUrl, &f.breaker, now, ignoreQuarantine, primary, requireUDP); advised != nil {
+		return advised
+	}
 
 	eligible := func(proxy C.Proxy) bool {
 		if proxy == nil || proxy == primary || proxy.Name() == primary.Name() {
@@ -95,32 +98,38 @@ func (f *Fallback) pickSecondary(primary C.Proxy, requireUDP bool) C.Proxy {
 		return true
 	}
 
+	bestInTier := func(accept func(penalized, quarantined bool) bool) C.Proxy {
+		var best C.Proxy
+		bestPrior := uint32(0xffffffff)
+		for _, proxy := range proxies {
+			if !eligible(proxy) {
+				continue
+			}
+			penalized, quarantined := f.breaker.stateFor(proxy, f.testUrl, now)
+			if !accept(penalized, quarantined) {
+				continue
+			}
+			prior := f.automaticSelection.priorPenaltyMS(proxy.Name(), now)
+			if best == nil || prior < bestPrior {
+				best = proxy
+				bestPrior = prior
+			}
+		}
+		return best
+	}
+
 	// Tier 0: clean alive (neither penalized nor quarantined)
-	for _, proxy := range proxies {
-		if !eligible(proxy) {
-			continue
-		}
-		penalized, quarantined := f.breaker.stateFor(proxy, f.testUrl, now)
-		if !penalized && !quarantined {
-			return proxy
-		}
+	if p := bestInTier(func(penalized, quarantined bool) bool { return !penalized && !quarantined }); p != nil {
+		return p
 	}
 	// Tier 1: non-quarantined alive (1-strike penalty only)
-	for _, proxy := range proxies {
-		if !eligible(proxy) {
-			continue
-		}
-		_, quarantined := f.breaker.stateFor(proxy, f.testUrl, now)
-		if !quarantined {
-			return proxy
-		}
+	if p := bestInTier(func(_, quarantined bool) bool { return !quarantined }); p != nil {
+		return p
 	}
 	// Tier 2: Fail-Open when all alive candidates are soft-quarantined
 	if ignoreQuarantine {
-		for _, proxy := range proxies {
-			if eligible(proxy) {
-				return proxy
-			}
+		if p := bestInTier(func(_, _ bool) bool { return true }); p != nil {
+			return p
 		}
 	}
 	return nil
@@ -129,32 +138,24 @@ func (f *Fallback) pickSecondary(primary C.Proxy, requireUDP bool) C.Proxy {
 // DialContext implements C.ProxyAdapter
 func (f *Fallback) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, error) {
 	proxy := f.findAliveProxy(true)
-	if f.automaticSelection.hasActiveRetryLease() {
-		c, err, proxy := f.automaticSelection.dialWithRecovery(ctx, metadata, proxy, func() []C.Proxy { return f.GetProxies(false) }, f.testUrl)
-		if err == nil {
-			c.AppendToChains(f)
-		} else if !errors.Is(err, errRecoveryInterrupted) {
-			f.onDialFailed(proxyAdapterType(proxy), err, f.healthCheck)
-		}
-
-		if N.NeedHandshake(c) {
-			hooks := f.dialHooks()
-			c = callback.NewHandshakeCallBackConn(c, func(err error) {
-				if err == nil || isHY2RemoteTargetError(err) {
-					f.breaker.recordSuccess(proxy)
-					f.onDialSuccess()
-				} else {
-					hooks.onCandidateFailure(proxy, nil, err)
-					f.onDialFailed(proxyAdapterType(proxy), err, f.healthCheck)
-				}
-			})
-		}
-
-		return c, err
+	if f.automaticSelection.shouldAbortCanceledRetryDial(ctx, metadata, proxy) {
+		return nil, recoveryInterrupted(ctx.Err())
 	}
-
 	secondary := f.pickSecondary(proxy, false)
 	return dialStaggeredHedged(ctx, metadata, proxy, secondary, f.dialHooks())
+}
+
+// SupportsSafeDialRetry forwards retry-safety verification to the active live
+// proxy so nested sub-groups preserve safe hedged retries.
+func (f *Fallback) SupportsSafeDialRetry() bool {
+	return f.supportsSafeDialRetryAtDepth(0)
+}
+
+func (f *Fallback) supportsSafeDialRetryAtDepth(depth int) bool {
+	if f == nil || depth >= maxSafeDialRetryUnwrapDepth {
+		return false
+	}
+	return supportsSafeDialRetryDepth(f.findAliveProxy(false), depth)
 }
 
 // ListenPacketContext implements C.ProxyAdapter
@@ -233,57 +234,64 @@ func (f *Fallback) findAliveProxy(touch bool) C.Proxy {
 	}
 	now := time.Now()
 	ignoreQuarantine := !f.breaker.anyNonQuarantinedAlive(proxies, f.testUrl, now)
+
+	bestInTier := func(accept func(penalized, quarantined bool) bool) (C.Proxy, uint32) {
+		var best C.Proxy
+		bestPrior := uint32(0xffffffff)
+		for _, proxy := range proxies {
+			if !proxy.AliveForTestUrl(f.testUrl) {
+				continue
+			}
+			penalized, quarantined := f.breaker.stateFor(proxy, f.testUrl, now)
+			if !accept(penalized, quarantined) {
+				continue
+			}
+			prior := f.automaticSelection.priorPenaltyMS(proxy.Name(), now)
+			if best == nil || prior < bestPrior {
+				best = proxy
+				bestPrior = prior
+			}
+		}
+		return best, bestPrior
+	}
+
 	if f.automaticSelection.active(now) {
+		_, minCleanPrior := bestInTier(func(penalized, quarantined bool) bool {
+			return !penalized && (!quarantined || ignoreQuarantine)
+		})
 		incumbent := f.automaticSelection.incumbent
 		if incumbent == nil && proxies[0].AliveForTestUrl(f.testUrl) {
 			penalized, quarantined := f.breaker.stateFor(proxies[0], f.testUrl, now)
-			if !penalized && (!quarantined || ignoreQuarantine) {
+			if !penalized && (!quarantined || ignoreQuarantine) && f.automaticSelection.priorPenaltyMS(proxies[0].Name(), now) <= minCleanPrior {
 				f.automaticSelection.incumbent = proxies[0]
 				return proxies[0]
 			}
 		}
 		if incumbent != nil && proxyPresent(proxies, incumbent) && incumbent.AliveForTestUrl(f.testUrl) {
 			penalized, quarantined := f.breaker.stateFor(incumbent, f.testUrl, now)
-			if !penalized && (!quarantined || ignoreQuarantine) {
+			if !penalized && (!quarantined || ignoreQuarantine) && f.automaticSelection.priorPenaltyMS(incumbent.Name(), now) <= minCleanPrior {
 				return incumbent
 			}
 		}
-		if advised := f.automaticSelection.advised(proxies, f.testUrl); advised != nil {
-			_, quarantined := f.breaker.stateFor(advised, f.testUrl, now)
-			if !quarantined || ignoreQuarantine {
-				f.automaticSelection.incumbent = advised
-				return advised
-			}
+		if advised := f.automaticSelection.advisedCandidateLocked(proxies, f.testUrl, &f.breaker, now, ignoreQuarantine, nil, false, false); advised != nil {
+			f.automaticSelection.incumbent = advised
+			return advised
 		}
 	}
 	// Tier 0: clean alive (neither penalized nor quarantined)
-	for _, proxy := range proxies {
-		if !proxy.AliveForTestUrl(f.testUrl) {
-			continue
-		}
-		penalized, quarantined := f.breaker.stateFor(proxy, f.testUrl, now)
-		if !penalized && !quarantined {
-			f.automaticSelection.incumbent = proxy
-			return proxy
-		}
+	if proxy, _ := bestInTier(func(penalized, quarantined bool) bool { return !penalized && !quarantined }); proxy != nil {
+		f.automaticSelection.incumbent = proxy
+		return proxy
 	}
 	// Tier 1: 1-strike penalized alive (not quarantined)
-	for _, proxy := range proxies {
-		if !proxy.AliveForTestUrl(f.testUrl) {
-			continue
-		}
-		_, quarantined := f.breaker.stateFor(proxy, f.testUrl, now)
-		if !quarantined {
-			f.automaticSelection.incumbent = proxy
-			return proxy
-		}
+	if proxy, _ := bestInTier(func(_, quarantined bool) bool { return !quarantined }); proxy != nil {
+		f.automaticSelection.incumbent = proxy
+		return proxy
 	}
 	// Tier 2: Fail-Open when all alive members are soft-quarantined
-	for _, proxy := range proxies {
-		if proxy.AliveForTestUrl(f.testUrl) {
-			f.automaticSelection.incumbent = proxy
-			return proxy
-		}
+	if proxy, _ := bestInTier(func(_, _ bool) bool { return true }); proxy != nil {
+		f.automaticSelection.incumbent = proxy
+		return proxy
 	}
 
 	return proxies[0]

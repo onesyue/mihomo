@@ -1,11 +1,17 @@
 package outboundgroup
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	C "github.com/metacubex/mihomo/constant"
 	P "github.com/metacubex/mihomo/constant/provider"
+
+	"github.com/stretchr/testify/require"
 )
 
 type measuredProxy struct {
@@ -120,4 +126,134 @@ func TestURLTestDefaultsZeroToleranceTo50msAntiJitter(t *testing.T) {
 	if got := group.Now(); got != "alternate" {
 		t.Fatalf("51ms improvement did not switch: got %s", got)
 	}
+}
+
+func TestURLTestDualHysteresis15PercentMarginAnd15sDwellWindow(t *testing.T) {
+	t.Run("relative_15_percent_margin_blocks_sub_15_percent_flapping_on_high_rtt", func(t *testing.T) {
+		tests := []struct {
+			name           string
+			tolerance      uint16
+			currentDelay   uint16
+			candidateDelay uint16
+			wantWinner     string
+		}{
+			{
+				// current=400ms => 15% is 60ms (> 30ms tolerance). Candidate=345ms (55ms = 13.75% improvement) -> NO switch!
+				name:           "13.75_percent_improvement_does_not_flap",
+				tolerance:      30,
+				currentDelay:   400,
+				candidateDelay: 345,
+				wantWinner:     "current",
+			},
+			{
+				// Exact boundary: 400 - 340 = 60ms == 15% -> strict '>' required -> NO switch!
+				name:           "exact_15_percent_boundary_does_not_flap",
+				tolerance:      30,
+				currentDelay:   400,
+				candidateDelay: 340,
+				wantWinner:     "current",
+			},
+			{
+				// 400 - 339 = 61ms > 60ms (15.25% > 15%) -> real degradation/improvement switches!
+				name:           "above_15_percent_improvement_switches",
+				tolerance:      30,
+				currentDelay:   400,
+				candidateDelay: 339,
+				wantWinner:     "candidate",
+			},
+			{
+				// Low RTT: current=100ms => 15% is 15ms (< 50ms tolerance), so 50ms floor governs.
+				name:           "low_rtt_uses_tolerance_floor",
+				tolerance:      50,
+				currentDelay:   100,
+				candidateDelay: 60,
+				wantWinner:     "current",
+			},
+		}
+
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				current := &measuredProxy{name: "current", delay: tc.currentDelay, alive: true}
+				candidate := &measuredProxy{name: "candidate", delay: tc.currentDelay + 100, alive: true}
+				provider := &measuredProvider{proxies: []C.Proxy{current, candidate}, version: 1}
+				group, err := NewURLTest(
+					GroupCommonOption{Name: "auto-rel", URL: "https://probe.invalid/"},
+					URLTestOption{Tolerance: tc.tolerance},
+					current,
+					[]P.ProxyProvider{provider},
+				)
+				require.NoError(t, err)
+				require.Equal(t, "current", group.Now())
+
+				candidate.delay = tc.candidateDelay
+				group.fastSingle.Reset()
+				require.Equal(t, tc.wantWinner, group.Now())
+			})
+		}
+	})
+
+	t.Run("15s_post_switch_dwell_prevents_ping_pong_but_bypasses_on_failure_or_quarantine", func(t *testing.T) {
+		for _, bypassMode := range []string{"hold_then_expire", "probe_dead_bypass", "circuit_breaker_bypass"} {
+			t.Run(bypassMode, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					nodeA := &hedgedTestProxy{
+						measuredProxy: &measuredProxy{name: "node-a", delay: 120, alive: true},
+						kind:          C.Vless,
+					}
+					nodeB := &hedgedTestProxy{
+						measuredProxy: &measuredProxy{name: "node-b", delay: 180, alive: true},
+						kind:          C.Vless,
+					}
+					provider := &measuredProvider{proxies: []C.Proxy{nodeA, nodeB}, version: 1}
+					group, err := NewURLTest(
+						GroupCommonOption{Name: "auto-dwell", URL: "https://probe.invalid/"},
+						URLTestOption{Tolerance: 30},
+						nodeA,
+						[]P.ProxyProvider{provider},
+					)
+					require.NoError(t, err)
+					defer group.Close()
+
+					// Initial selection picks node-a (no switch yet).
+					require.Equal(t, "node-a", group.Now())
+
+					// 1st switch: node-b drops to 40ms (120 > 40 + 30) -> switches immediately and starts 15s dwell.
+					nodeB.delay = 40
+					group.fastSingle.Reset()
+					require.Equal(t, "node-b", group.Now())
+
+					// 4s later (inside 15s dwell), node-b degrades to 150ms while node-a is 45ms.
+					time.Sleep(4 * time.Second)
+					nodeB.delay = 150
+					nodeA.delay = 45
+					group.fastSingle.Reset()
+
+					switch bypassMode {
+					case "hold_then_expire":
+						// Healthy node-b is held during the 15s post-switch dwell window!
+						require.Equal(t, "node-b", group.Now(), "healthy winner inside 15s dwell must not ping-pong")
+						// At t=14.9s, still inside 15s dwell -> still held.
+						time.Sleep(10900 * time.Millisecond)
+						group.fastSingle.Reset()
+						require.Equal(t, "node-b", group.Now())
+						// At t=15.1s, dwell expires -> switches cleanly to node-a!
+						time.Sleep(200 * time.Millisecond)
+						group.fastSingle.Reset()
+						require.Equal(t, "node-a", group.Now())
+
+					case "probe_dead_bypass":
+						nodeB.alive = false
+						nodeB.delay = 0xffff
+						group.fastSingle.Reset()
+						require.Equal(t, "node-a", group.Now(), "probe failure must bypass 15s dwell immediately")
+
+					case "circuit_breaker_bypass":
+						group.breaker.recordFailureTransition(nodeB, context.Background(), errors.New("dial reset"), group.testUrl, time.Now())
+						group.fastSingle.Reset()
+						require.Equal(t, "node-a", group.Now(), "circuit-breaker penalty/quarantine must bypass 15s dwell immediately")
+					}
+				})
+			})
+		}
+	})
 }

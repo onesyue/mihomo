@@ -185,12 +185,20 @@ func (f *urlTestFlight) onLatestDeadline(gen int) {
 }
 
 func (f *urlTestFlight) wait(ctx context.Context) (uint16, error) {
-	defer f.release(ctx)
+	waitStart := time.Now()
 	select {
 	case <-ctx.Done():
+		f.release(ctx)
+		if callerTrace := probestage.FromContext(ctx); callerTrace != nil && callerTrace.Waterfall().TotalMS == nil {
+			callerTrace.RecordTotalOnFailure(time.Since(waitStart))
+		}
 		return 0, ctx.Err()
 	case <-f.done:
+		f.release(ctx)
 		if f.err != nil {
+			if callerTrace := probestage.FromContext(ctx); callerTrace != nil && callerTrace.Waterfall().TotalMS == nil {
+				callerTrace.RecordTotalOnFailure(time.Since(waitStart))
+			}
 			if err := ctx.Err(); err != nil {
 				return 0, err
 			}

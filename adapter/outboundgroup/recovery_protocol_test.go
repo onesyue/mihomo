@@ -40,8 +40,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-const protocolProbe = "http://fixture.invalid/health"
-const fixtureUUID = "00000000-0000-4000-8000-000000000001"
+const (
+	protocolProbe = "http://fixture.invalid/health"
+	fixtureUUID   = "00000000-0000-4000-8000-000000000001"
+)
 
 type fixtureProvider struct {
 	*advisoryProvider
@@ -59,6 +61,7 @@ func (p *countingProtocolProxy) DialContext(ctx context.Context, m *C.Metadata) 
 	p.dials.Add(1)
 	return p.Proxy.DialContext(ctx, m)
 }
+
 func startRealityFixture(t *testing.T) C.Proxy {
 	t.Helper()
 	path := os.Getenv("YUELINK_REALITY_FIXTURE")
@@ -96,6 +99,7 @@ func startRealityFixture(t *testing.T) C.Proxy {
 	t.Cleanup(func() { _ = native.Close() })
 	return native
 }
+
 func measureProtocol(t *testing.T, p C.Proxy) {
 	t.Helper()
 	status, err := utils.NewUnsignedRanges[uint16]("204")
@@ -107,6 +111,7 @@ func measureProtocol(t *testing.T, p C.Proxy) {
 	require.True(t, p.AliveForTestUrl(protocolProbe))
 	require.Positive(t, p.LastDelayForTestUrl(protocolProbe))
 }
+
 func protocolEcho(t *testing.T, c C.Conn) {
 	t.Helper()
 	require.NoError(t, c.SetDeadline(time.Now().Add(3*time.Second)))
@@ -118,6 +123,7 @@ func protocolEcho(t *testing.T, c C.Conn) {
 	require.NoError(t, err)
 	require.Equal(t, payload, reply)
 }
+
 func newProtocolGroup(t *testing.T, kind string, retry bool, members ...C.Proxy) testAdvisoryGroup {
 	t.Helper()
 	provider := &fixtureProvider{advisoryProvider: &advisoryProvider{&measuredProvider{proxies: members, version: 1}}}
@@ -131,6 +137,7 @@ func newProtocolGroup(t *testing.T, kind string, retry bool, members ...C.Proxy)
 	require.NoError(t, e)
 	return g
 }
+
 func deadVLESS(t *testing.T) C.Proxy {
 	t.Helper()
 	l, e := net.Listen("tcp", "127.0.0.1:0")
@@ -141,6 +148,7 @@ func deadVLESS(t *testing.T) C.Proxy {
 	require.NoError(t, e)
 	return &measuredProxy{Proxy: v, name: "refused", delay: 1, alive: true}
 }
+
 func TestProtocolRealityRecoveryThirtyPairs(t *testing.T) {
 	reality := &countingProtocolProxy{Proxy: startRealityFixture(t)}
 	measureProtocol(t, reality)
@@ -222,6 +230,7 @@ func (h *hyFixtureHandler) NewConnection(_ context.Context, c net.Conn, _ M.Meta
 	_, e = io.Copy(c, r)
 	return e
 }
+
 func (*hyFixtureHandler) NewPacketConnection(_ context.Context, c N.PacketConn, _ M.Metadata) error {
 	return c.Close()
 }
@@ -252,6 +261,7 @@ func startHYFixture(t *testing.T) (C.Proxy, *hyFixtureHandler) {
 	t.Cleanup(func() { _ = native.Close() })
 	return A.NewProxy(native), handler
 }
+
 func TestProtocolHY2PortFailureAndTCPBaseline(t *testing.T) {
 	hy, handler := startHYFixture(t)
 	measureProtocol(t, hy)
@@ -284,7 +294,8 @@ func TestProtocolHY2PortFailureAndTCPBaseline(t *testing.T) {
 	cancel()
 	require.Error(t, e)
 	require.False(t, blocked.AliveForTestUrl(protocolProbe))
-	require.False(t, supportsSafeDialRetry(blocked), "HY2 remains outside retry proof")
+	require.True(t, supportsSafeDialRetry(blocked), "HY2 pre-stream dial errors carry safe retry proof")
+	require.True(t, dialattempt.ProvenBeforeApplicationData(e))
 	for _, kind := range []string{"url-test", "fallback"} {
 		t.Run(kind, func(t *testing.T) {
 			group := newProtocolGroup(t, kind, false, blocked, reality, hy)
