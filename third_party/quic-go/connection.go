@@ -6,7 +6,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/metacubex/tls"
 	"io"
 	"net"
 	"reflect"
@@ -15,6 +14,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/metacubex/tls"
 
 	"github.com/metacubex/quic-go/internal/ackhandler"
 	"github.com/metacubex/quic-go/internal/handshake"
@@ -603,6 +604,7 @@ func (c *Conn) run() (err error) {
 
 	// drain queued packets that will never be processed
 	defer c.receivedPackets.Clear()
+	defer c.releaseUndecryptablePackets()
 
 	c.timer = time.NewTimer(monotime.Until(c.idleTimeoutStartTime().Add(c.config.HandshakeIdleTimeout)))
 
@@ -648,10 +650,11 @@ runLoop:
 			var processedUndecryptablePacket bool
 			queue := c.undecryptablePacketsToProcess
 			c.undecryptablePacketsToProcess = nil
-			for _, p := range queue {
+			for i, p := range queue {
 				// undecryptable packets are only queued during the handshake, i.e. on the active path
 				processed, err := c.handleOnePacket(p.receivedPacket, p.checksum, activePathID)
 				if err != nil {
+					c.undecryptablePacketsToProcess = queue[i+1:]
 					c.setCloseError(&closeError{err: err})
 					break runLoop
 				}
@@ -1005,7 +1008,7 @@ func (c *Conn) handleHandshakeComplete(now monotime.Time) error {
 	defer close(c.handshakeCompleteChan)
 	// Once the handshake completes, we have derived 1-RTT keys.
 	// There's no point in queueing undecryptable packets for later decryption anymore.
-	c.undecryptablePackets = nil
+	releaseUndecryptableSlice(&c.undecryptablePackets)
 
 	c.connIDManager.SetHandshakeComplete()
 	c.connIDGenerator.SetHandshakeComplete(now.Add(3 * c.rttStats.PTO(false)))
@@ -1112,6 +1115,9 @@ func (c *Conn) handleOnePacket(
 	datagramPayloadChecksum qlog.DatagramPayloadChecksum, // only for logging
 	path pathID, // only for logging
 ) (wasProcessed bool, _ error) {
+	if rp.buffer != nil {
+		defer rp.buffer.MaybeRelease()
+	}
 	c.sentPacketHandler.ReceivedBytes(rp.Size(), rp.rcvTime)
 
 	if wire.IsVersionNegotiationPacket(rp.data) {
@@ -1173,6 +1179,9 @@ func (c *Conn) handleOnePacket(
 					}
 				}
 				c.logger.Debugf("error parsing packet: %s", err)
+				if counter == 0 && p.buffer != nil {
+					p.buffer.Decrement()
+				}
 				break
 			}
 			lastConnID = hdr.DestConnectionID
@@ -1186,6 +1195,9 @@ func (c *Conn) handleOnePacket(
 					})
 				}
 				c.logger.Debugf("Dropping packet with version %x. Expected %x.", hdr.Version, c.version)
+				if counter == 0 && p.buffer != nil {
+					p.buffer.Decrement()
+				}
 				break
 			}
 
@@ -1224,7 +1236,6 @@ func (c *Conn) handleOnePacket(
 		}
 	}
 
-	p.buffer.MaybeRelease()
 	c.blocked = blockModeNone
 	return wasProcessed, nil
 }
@@ -1524,8 +1535,7 @@ func (c *Conn) handleUnpackError(err error, p receivedPacket, pt qlog.PacketType
 	case handshake.ErrKeysNotYetAvailable:
 		// Sealer for this encryption level not yet available.
 		// Try again later.
-		c.tryQueueingUndecryptablePacket(p, pt, datagramPayloadChecksum)
-		return true, nil
+		return c.tryQueueingUndecryptablePacket(p, pt, datagramPayloadChecksum), nil
 	case wire.ErrInvalidReservedBits:
 		return false, &qerr.TransportError{
 			ErrorCode:    qerr.ProtocolViolation,
@@ -1684,6 +1694,9 @@ func (c *Conn) handleRetryPacket(hdr *wire.Header, data []byte, rcvTime monotime
 }
 
 func (c *Conn) handleVersionNegotiationPacket(p receivedPacket) error {
+	if p.buffer != nil {
+		defer p.buffer.Decrement()
+	}
 	if c.perspective == protocol.PerspectiveServer || // servers never receive version negotiation packets
 		c.receivedFirstPacket || c.receivedRetry || c.versionNegotiated { // ignore version negotiation packets received after any other packet
 		if c.qlogger != nil {
@@ -2210,6 +2223,9 @@ func (c *Conn) handlePathChallengeFrame(f *wire.PathChallengeFrame, path pathID,
 	if err != nil {
 		return err
 	}
+	if buf != nil {
+		defer buf.Release()
+	}
 	c.logShortHeaderPacketWithDatagramPayloadChecksum(probe, protocol.ECNNon, buf.Len(), false, 0, strconv.FormatInt(int64(path), 10))
 	c.registerPackedShortHeaderPacket(probe, protocol.ECNNon, now)
 	tr.WriteTo(buf.Data, c.conn.RemoteAddr())
@@ -2647,6 +2663,9 @@ func (c *Conn) sendPackets(now monotime.Time) error {
 				probe, buf, err := c.packer.PackPathProbePacket(connID, []ackhandler.Frame{frame}, c.version)
 				if err != nil {
 					return err
+				}
+				if buf != nil {
+					defer buf.Release()
 				}
 				c.logger.Debugf("sending path probe packet from %s", c.LocalAddr())
 				h, _ := c.connIDGenerator.Handler((*packetHandlerMap)(tr))
@@ -3130,9 +3149,25 @@ func (c *Conn) scheduleSending() {
 	}
 }
 
+func releaseUndecryptableSlice(packets *[]receivedPacketWithChecksum) {
+	for i := range *packets {
+		if b := (*packets)[i].buffer; b != nil {
+			b.Decrement()
+			b.MaybeRelease()
+		}
+		(*packets)[i] = receivedPacketWithChecksum{}
+	}
+	*packets = nil
+}
+
+func (c *Conn) releaseUndecryptablePackets() {
+	releaseUndecryptableSlice(&c.undecryptablePackets)
+	releaseUndecryptableSlice(&c.undecryptablePacketsToProcess)
+}
+
 // tryQueueingUndecryptablePacket queues a packet for which we're missing the decryption keys.
 // The qlogevents.PacketType is only used for logging purposes.
-func (c *Conn) tryQueueingUndecryptablePacket(p receivedPacket, pt qlog.PacketType, datagramPayloadChecksum qlog.DatagramPayloadChecksum) {
+func (c *Conn) tryQueueingUndecryptablePacket(p receivedPacket, pt qlog.PacketType, datagramPayloadChecksum qlog.DatagramPayloadChecksum) bool {
 	if c.handshakeComplete {
 		panic("shouldn't queue undecryptable packets after handshake completion")
 	}
@@ -3149,7 +3184,7 @@ func (c *Conn) tryQueueingUndecryptablePacket(p receivedPacket, pt qlog.PacketTy
 			})
 		}
 		c.logger.Infof("Dropping undecryptable packet (%d bytes). Undecryptable packet queue full.", p.Size())
-		return
+		return false
 	}
 	c.logger.Infof("Queueing packet (%d bytes) for later decryption", p.Size())
 	if c.qlogger != nil {
@@ -3163,6 +3198,7 @@ func (c *Conn) tryQueueingUndecryptablePacket(p receivedPacket, pt qlog.PacketTy
 		})
 	}
 	c.undecryptablePackets = append(c.undecryptablePackets, receivedPacketWithChecksum{receivedPacket: p, checksum: datagramPayloadChecksum})
+	return true
 }
 
 func (c *Conn) queueControlFrame(f wire.Frame) {

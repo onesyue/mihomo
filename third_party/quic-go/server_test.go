@@ -3,12 +3,13 @@ package quic
 import (
 	"context"
 	"crypto/rand"
-	"github.com/metacubex/tls"
 	"errors"
 	"net"
 	"slices"
 	"testing"
 	"time"
+
+	"github.com/metacubex/tls"
 
 	"github.com/metacubex/quic-go/internal/handshake"
 	"github.com/metacubex/quic-go/internal/monotime"
@@ -1391,4 +1392,74 @@ func TestServer0RTTQueueing(t *testing.T) {
 	for _, event := range expectedEvents {
 		require.Contains(t, eventRecorder.Events(qlog.PacketDropped{}), event)
 	}
+}
+
+type collidingConnIDGenerator struct {
+	fixed protocol.ConnectionID
+}
+
+func (g collidingConnIDGenerator) GenerateConnectionID() (protocol.ConnectionID, error) {
+	return g.fixed, nil
+}
+
+func (g collidingConnIDGenerator) ConnectionIDLen() int {
+	return g.fixed.Len()
+}
+
+func TestServerHandleInitialCollisionDoesNotDeadlockAndReleasesBuffers(t *testing.T) {
+	clientDestConnID := protocol.ParseConnectionID([]byte{1, 2, 3, 4, 5, 6, 7, 8})
+	var server *testServer
+	server = newTestServer(t, &serverOpts{
+		newConn: func(
+			ctx context.Context,
+			ctxCancel context.CancelCauseFunc,
+			conn sendConn,
+			runner connRunner,
+			origDestConnID protocol.ConnectionID,
+			retrySrcConnID protocol.ConnectionID,
+			cDestConnID protocol.ConnectionID,
+			destConnID protocol.ConnectionID,
+			srcConnID protocol.ConnectionID,
+			connIDGenerator ConnectionIDGenerator,
+			statelessResetter *statelessResetter,
+			conf *Config,
+			tlsConf *tls.Config,
+			tokenGenerator *handshake.TokenGenerator,
+			clientAddrVerified bool,
+			rtt time.Duration,
+			tracer qlogwriter.Trace,
+			logger utils.Logger,
+			v protocol.Version,
+		) *wrappedConn {
+			// Simulate concurrent registration of clientDestConnID after handleInitialImpl's
+			// initial s.tr.Get check so s.tr.AddWithConnID returns !added on an unstarted Conn.
+			server.tr.Add(clientDestConnID, &mockPacketHandler{})
+			return newConnection(
+				ctx, ctxCancel, conn, runner, origDestConnID, retrySrcConnID,
+				cDestConnID, destConnID, srcConnID, connIDGenerator, statelessResetter,
+				conf, tlsConf, tokenGenerator, clientAddrVerified, rtt, tracer, logger, v,
+			)
+		},
+	})
+	server.statelessResetter = newStatelessResetter(nil)
+
+	p := getValidInitialPacket(t, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 12345}, randConnID(6), clientDestConnID)
+	pktBuf := p.buffer
+	require.Equal(t, 1, pktBuf.refCount)
+
+	hdr, _, _, err := wire.ParsePacket(p.data)
+	require.NoError(t, err)
+
+	done := make(chan error, 1)
+	go func() {
+		done <- server.handleInitialImpl(p, hdr)
+	}()
+
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("handleInitialImpl deadlocked on unstarted Conn in !added collision branch")
+	}
+	require.Zero(t, pktBuf.refCount, "rejected unstarted Conn must clear receivedPackets and release packetBuffer")
 }

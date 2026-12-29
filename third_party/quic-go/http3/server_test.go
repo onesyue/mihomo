@@ -3,16 +3,17 @@ package http3
 import (
 	"bytes"
 	"context"
-	"github.com/metacubex/tls"
 	"fmt"
 	"io"
 	"log/slog"
 	"net"
-	"github.com/metacubex/http"
-	"github.com/metacubex/http/httptest"
 	"runtime"
 	"testing"
 	"time"
+
+	"github.com/metacubex/http"
+	"github.com/metacubex/http/httptest"
+	"github.com/metacubex/tls"
 
 	"github.com/metacubex/quic-go"
 	"github.com/metacubex/quic-go/http3/internal/testdata"
@@ -593,8 +594,8 @@ func TestServerHTTPStreamHijacking(t *testing.T) {
 	s := &Server{
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusOK)
-			str, err := w.(HTTPStreamer).HTTPStream()
-			if err != nil {
+			str := w.(HTTPStreamer).HTTPStream()
+			if str == nil {
 				return
 			}
 			str.Write([]byte("foobar"))
@@ -631,7 +632,7 @@ func TestServerHTTPStreamHijackingWithoutResponse(t *testing.T) {
 	errChan := make(chan error, 1)
 	s := &Server{
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			str, _ := w.(HTTPStreamer).HTTPStream()
+			str := w.(HTTPStreamer).HTTPStream()
 			_, err := str.Write([]byte("foobar"))
 			errChan <- err
 			str.CancelWrite(quic.StreamErrorCode(ErrCodeRequestRejected))

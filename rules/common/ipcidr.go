@@ -55,6 +55,10 @@ func (i *IPCIDR) Payload() string {
 	return i.ipnet.String()
 }
 
+func (i *IPCIDR) Options() (prefix netip.Prefix, isSourceIP bool, noResolveIP bool) {
+	return i.ipnet, i.isSourceIP, i.noResolveIP
+}
+
 func NewIPCIDR(s string, adapter string, opts ...IPCIDROption) (*IPCIDR, error) {
 	ipnet, err := netip.ParsePrefix(s)
 	if err != nil {

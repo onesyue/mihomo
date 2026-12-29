@@ -13,6 +13,16 @@ import (
 var MrsMagicBytes = [4]byte{'M', 'R', 'S', 1} // MRSv1
 
 func rulesMrsParse(buf []byte, strategy ruleStrategy) (ruleStrategy, error) {
+	if ds, ok := strategy.(*domainStrategy); ok {
+		if err := loadDomainStrategyMrs(buf, ds); err != nil {
+			return nil, err
+		}
+		return ds, nil
+	}
+	return parseMrsIntoStrategy(buf, strategy)
+}
+
+func parseMrsIntoStrategy(buf []byte, strategy ruleStrategy) (ruleStrategy, error) {
 	if _strategy, ok := strategy.(mrsRuleStrategy); ok {
 		reader, err := zstd.NewReader(bytes.NewReader(buf))
 		if err != nil {

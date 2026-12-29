@@ -2,12 +2,13 @@ package quic
 
 import (
 	"context"
-	"github.com/metacubex/tls"
 	"errors"
 	"fmt"
 	"net"
 	"sync"
 	"time"
+
+	"github.com/metacubex/tls"
 
 	"github.com/metacubex/quic-go/internal/handshake"
 	"github.com/metacubex/quic-go/internal/monotime"
@@ -826,6 +827,8 @@ func (s *baseServer) handleInitialImpl(p receivedPacket, hdr *wire.Header) error
 	}
 	connID, err := s.connIDGenerator.GenerateConnectionID()
 	if err != nil {
+		cancel(err)
+		p.buffer.Release()
 		return err
 	}
 	s.logger.Debugf("Changing connection ID to %s.", connID)
@@ -856,8 +859,24 @@ func (s *baseServer) handleInitialImpl(p receivedPacket, hdr *wire.Header) error
 	// under normal circumstances the packet would just be routed to that connection.
 	// The only time this collision will occur if we receive the two Initial packets at the same time.
 	if added := s.tr.AddWithConnID(hdr.DestConnectionID, connID, conn); !added {
-		delete(s.zeroRTTQueues, hdr.DestConnectionID)
-		conn.closeWithTransportError(ConnectionRefused)
+		if q, ok := s.zeroRTTQueues[hdr.DestConnectionID]; ok {
+			for _, qp := range q.packets {
+				qp.buffer.Release()
+			}
+			delete(s.zeroRTTQueues, hdr.DestConnectionID)
+		}
+		refusedErr := &qerr.TransportError{ErrorCode: ConnectionRefused}
+		if conn.testHooks != nil {
+			if conn.testHooks.closeWithTransportError != nil {
+				conn.testHooks.closeWithTransportError(ConnectionRefused)
+			}
+		} else if conn.Conn != nil {
+			conn.receivedPackets.Clear()
+			if conn.qlogger != nil {
+				conn.qlogger.Close()
+			}
+		}
+		cancel(refusedErr)
 		return nil
 	}
 	// Pass queued 0-RTT to the newly established connection.

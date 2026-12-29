@@ -16,6 +16,7 @@ import (
 	"github.com/metacubex/chi"
 	"github.com/metacubex/chi/render"
 	"github.com/metacubex/http"
+	"github.com/metacubex/mihomo/adapter/provider"
 	"github.com/metacubex/mihomo/component/recoveryprobe"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/tunnel"
@@ -55,6 +56,7 @@ func RegisterYueLinkRoutes(r chi.Router) {
 	r.Post("/yuelink/recovery/quic-dns-reset", postYueLinkQuicDNSReset)
 	r.Post("/yuelink/network/changed", postYueLinkNetworkChanged)
 	r.Post("/yuelink/memory/scavenge", postYueLinkMemoryScavenge)
+	r.Post("/yuelink/runtime/suspend", postYueLinkRuntimeSuspend)
 	r.Get("/yuelink/diagnostics", getYueLinkDiagnostics)
 	r.Get("/yuelink/rules/match", getYueLinkRuleMatch)
 }
@@ -466,5 +468,26 @@ func postYueLinkMemoryScavenge(w http.ResponseWriter, r *http.Request) {
 		Status:            "ok",
 		HeapInuseBytes:    heapInuse,
 		HeapReleasedBytes: heapReleased,
+	})
+}
+
+type yueLinkRuntimeSuspendRequest struct {
+	Suspended *bool `json:"suspended"`
+}
+
+type yueLinkRuntimeSuspendResponse struct {
+	Suspended bool `json:"suspended"`
+}
+
+func postYueLinkRuntimeSuspend(w http.ResponseWriter, r *http.Request) {
+	var req yueLinkRuntimeSuspendRequest
+	if err := render.DecodeJSON(r.Body, &req); err != nil || req.Suspended == nil {
+		render.Status(r, http.StatusBadRequest)
+		render.JSON(w, r, ErrBadRequest)
+		return
+	}
+	provider.SetHealthChecksSuspended(*req.Suspended)
+	render.JSON(w, r, yueLinkRuntimeSuspendResponse{
+		Suspended: provider.HealthChecksSuspended(),
 	})
 }

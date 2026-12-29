@@ -35,13 +35,30 @@ type sconn struct {
 	logger utils.Logger
 
 	// If GSO enabled, and we receive a GSO error for this remote address, GSO is disabled.
-	gotGSOError bool
+	gotGSOError atomic.Bool
 	// Used to catch the error sometimes returned by the first sendmsg call on Linux,
 	// see https://github.com/golang/go/issues/63322.
-	wroteFirstPacket bool
+	wroteFirstPacket atomic.Bool
 }
 
 var _ sendConn = &sconn{}
+
+func reserveOOBCapacity(oob []byte) []byte {
+	// Reserve 64 bytes of spare capacity so appending UDP_SEGMENT and ECN
+	// control messages never reallocates or aliases across swapped remoteAddrInfo.
+	buf := make([]byte, len(oob), len(oob)+64)
+	copy(buf, oob)
+	return buf
+}
+
+func sameUDPAddrFamily(a, b net.Addr) bool {
+	ua, okA := a.(*net.UDPAddr)
+	ub, okB := b.(*net.UDPAddr)
+	if !okA || !okB || ua == nil || ub == nil || len(ua.IP) == 0 || len(ub.IP) == 0 {
+		return false
+	}
+	return (ua.IP.To4() != nil) == (ub.IP.To4() != nil)
+}
 
 func newSendConn(c rawConn, remote net.Addr, info packetInfo, logger utils.Logger) *sconn {
 	localAddr := c.LocalAddr()
@@ -53,10 +70,7 @@ func newSendConn(c rawConn, remote net.Addr, info packetInfo, logger utils.Logge
 		}
 	}
 
-	oob := info.OOB()
-	// increase oob slice capacity, so we can add the UDP_SEGMENT and ECN control messages without allocating
-	l := len(oob)
-	oob = append(oob, make([]byte, 64)...)[:l]
+	oob := reserveOOBCapacity(info.OOB())
 	sc := &sconn{
 		rawConn:   c,
 		localAddr: localAddr,
@@ -73,8 +87,8 @@ func (c *sconn) Write(p []byte, gsoSize uint16, ecn protocol.ECN) error {
 	ai := c.remoteAddrInfo.Load()
 	err := c.writePacket(p, ai.addr, ai.oob, gsoSize, ecn)
 	if err != nil && isGSOError(err) {
-		// disable GSO for future calls
-		c.gotGSOError = true
+		// disable GSO for future calls on this path
+		c.gotGSOError.Store(true)
 		if c.logger.Debug() {
 			c.logger.Debugf("GSO failed when sending to %s", ai.addr)
 		}
@@ -93,10 +107,10 @@ func (c *sconn) Write(p []byte, gsoSize uint16, ecn protocol.ECN) error {
 
 func (c *sconn) writePacket(p []byte, addr net.Addr, oob []byte, gsoSize uint16, ecn protocol.ECN) error {
 	_, err := c.WritePacket(p, addr, oob, gsoSize, ecn)
-	if err != nil && !c.wroteFirstPacket && isPermissionError(err) {
+	if err != nil && !c.wroteFirstPacket.Load() && isPermissionError(err) {
 		_, err = c.WritePacket(p, addr, oob, gsoSize, ecn)
 	}
-	c.wroteFirstPacket = true
+	c.wroteFirstPacket.Store(true)
 	return err
 }
 
@@ -108,16 +122,42 @@ func (c *sconn) WriteTo(b []byte, addr net.Addr, info packetInfo) error {
 func (c *sconn) capabilities() connCapabilities {
 	capabilities := c.rawConn.capabilities()
 	if capabilities.GSO {
-		capabilities.GSO = !c.gotGSOError
+		capabilities.GSO = !c.gotGSOError.Load()
 	}
 	return capabilities
 }
 
 func (c *sconn) ChangeRemoteAddr(addr net.Addr, info packetInfo) {
+	prev := c.remoteAddrInfo.Load()
+	if prev == nil || !udpAddrsSameIP(prev.addr, addr) {
+		c.gotGSOError.Store(false)
+	}
 	c.remoteAddrInfo.Store(&remoteAddrInfo{
 		addr: addr,
-		oob:  info.OOB(),
+		oob:  reserveOOBCapacity(info.OOB()),
 	})
+}
+
+func (c *sconn) SetRemoteAddr(addr net.Addr) {
+	for {
+		ai := c.remoteAddrInfo.Load()
+		var oob []byte
+		if ai != nil && len(ai.oob) > 0 && sameUDPAddrFamily(ai.addr, addr) {
+			oob = reserveOOBCapacity(ai.oob)
+		} else {
+			oob = make([]byte, 0, 64)
+		}
+		newAi := &remoteAddrInfo{
+			addr: addr,
+			oob:  oob,
+		}
+		if c.remoteAddrInfo.CompareAndSwap(ai, newAi) {
+			if ai == nil || !udpAddrsSameIP(ai.addr, addr) {
+				c.gotGSOError.Store(false)
+			}
+			return
+		}
+	}
 }
 
 func (c *sconn) RemoteAddr() net.Addr { return c.remoteAddrInfo.Load().addr }

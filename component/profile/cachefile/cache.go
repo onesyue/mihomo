@@ -3,6 +3,7 @@ package cachefile
 import (
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/metacubex/mihomo/component/profile"
@@ -13,9 +14,10 @@ import (
 )
 
 var (
-	initOnce     sync.Once
-	fileMode     os.FileMode = 0o666
-	defaultCache *CacheFile
+	initOnce        sync.Once
+	fileMode        os.FileMode = 0o666
+	defaultCache    *CacheFile
+	defaultCachePtr atomic.Pointer[CacheFile]
 
 	bucketSelected         = []byte("selected")
 	bucketFakeip           = []byte("fakeip")
@@ -28,6 +30,19 @@ var (
 // CacheFile store and update the cache file
 type CacheFile struct {
 	DB *bbolt.DB
+
+	// Read-through / write-behind coalesced Fake-IP overlay.
+	// Lock order: fakeipFlushMu -> fakeipMu (fakeipMu is never held during bbolt I/O).
+	fakeipFlushMu      sync.Mutex
+	fakeipMu           sync.Mutex
+	fakeipPending      map[string]map[string]fakeipOverlayEntry
+	fakeipFlushing     map[string]map[string]fakeipOverlayEntry
+	fakeipPendingCount int
+	fakeipFlushTimer   *time.Timer
+	fakeipTimerArmed   bool
+	fakeipFlushRunning bool
+	fakeipClosed       bool
+	fakeipCommitHook   func(func() error) error
 }
 
 func (c *CacheFile) SetSelected(group, selected string) {
@@ -74,6 +89,34 @@ func (c *CacheFile) SelectedMap() map[string]string {
 }
 
 func (c *CacheFile) Close() error {
+	if c == nil || c.DB == nil {
+		return nil
+	}
+
+	c.fakeipFlushMu.Lock()
+	c.fakeipMu.Lock()
+	c.fakeipClosed = true
+	if c.fakeipFlushTimer != nil {
+		c.fakeipFlushTimer.Stop()
+	}
+	c.fakeipTimerArmed = false
+	snapshot := c.fakeipPending
+	c.fakeipFlushing = snapshot
+	c.fakeipPending = nil
+	c.fakeipPendingCount = 0
+	c.fakeipMu.Unlock()
+
+	if len(snapshot) > 0 {
+		if err := c.commitFakeipSnapshot(snapshot); err != nil && !isBboltNotOpenErr(err) {
+			log.Warnln("[CacheFile] final fakeip flush on close to %s failed: %s", c.DB.Path(), err.Error())
+		}
+	}
+
+	c.fakeipMu.Lock()
+	c.fakeipFlushing = nil
+	c.fakeipMu.Unlock()
+	c.fakeipFlushMu.Unlock()
+
 	return c.DB.Close()
 }
 
@@ -96,6 +139,7 @@ func initCache() {
 	defaultCache = &CacheFile{
 		DB: db,
 	}
+	defaultCachePtr.Store(defaultCache)
 }
 
 // Cache return singleton of CacheFile
@@ -103,4 +147,14 @@ func Cache() *CacheFile {
 	initOnce.Do(initCache)
 
 	return defaultCache
+}
+
+// FlushDefaultFakeIPPending synchronously flushes pending Fake-IP mutations if
+// the singleton CacheFile has already been initialized, without opening cache.db
+// when persistence is unused.
+func FlushDefaultFakeIPPending() error {
+	if c := defaultCachePtr.Load(); c != nil {
+		return c.FlushFakeIPPending()
+	}
+	return nil
 }

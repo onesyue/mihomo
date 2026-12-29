@@ -275,6 +275,10 @@ func (c *Conn) SetRemoteAddr(addr net.Addr) {
 	if c == nil || c.conn == nil || addr == nil {
 		return
 	}
+	if setter, ok := c.conn.(interface{ SetRemoteAddr(net.Addr) }); ok {
+		setter.SetRemoteAddr(addr)
+		return
+	}
 	c.conn.ChangeRemoteAddr(addr, packetInfo{})
 }
 

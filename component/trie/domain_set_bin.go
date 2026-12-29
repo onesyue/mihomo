@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"runtime"
 )
 
 func (ss *DomainSet) WriteBin(w io.Writer) (err error) {
@@ -43,6 +44,7 @@ func (ss *DomainSet) WriteBin(w io.Writer) (err error) {
 		return err
 	}
 	_, err = w.Write(ss.labels)
+	runtime.KeepAlive(ss)
 	if err != nil {
 		return err
 	}

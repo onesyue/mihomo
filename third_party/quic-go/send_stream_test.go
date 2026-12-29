@@ -1964,3 +1964,41 @@ func TestSendStreamResetStreamAtRandomized(t *testing.T) {
 	require.GreaterOrEqual(t, highestOffset, reliableOffset)
 	require.Equal(t, data[:reliableOffset], received[:reliableOffset])
 }
+
+func TestSendStreamStopSendingAfterNextFramePopCompletesStream(t *testing.T) {
+	const streamID protocol.StreamID = 2026
+	mockCtrl := gomock.NewController(t)
+	mockFC := newTestStreamFlowControllerWithSendWindow(streamID, protocol.MaxByteCount)
+	mockSender := NewMockStreamSender(mockCtrl)
+	str := newSendStream(context.Background(), streamID, mockSender, mockFC, false)
+
+	completedCount := 0
+	mockSender.EXPECT().onStreamCompleted(streamID).Do(func(protocol.StreamID) {
+		completedCount++
+	})
+	mockSender.EXPECT().onHasStreamControlFrame(streamID, str)
+
+	// Simulate packetizer popping nextFrame AND peer STOP_SENDING arriving + RESET_STREAM
+	// ACKed during the window where Write unlocked s.mutex to invoke onHasStreamData.
+	mockSender.EXPECT().onHasStreamData(streamID, str).Do(func(protocol.StreamID, *SendStream) {
+		f, _, _ := str.popStreamFrame(protocol.MaxByteCount, protocol.Version1)
+		require.NotNil(t, f.Frame)
+		require.Equal(t, []byte("hello"), f.Frame.Data)
+
+		str.handleStopSendingFrame(&wire.StopSendingFrame{StreamID: streamID, ErrorCode: 77})
+		cf, ok, _ := str.getControlFrame(monotime.Now())
+		require.True(t, ok)
+		cf.Handler.OnAcked(cf.Frame)
+	})
+
+	n, err := str.Write([]byte("hello"))
+	require.NoError(t, err)
+	require.Equal(t, 5, n)
+	require.Equal(t, 1, completedCount, "stream must flag cancellation and complete when STOP_SENDING arrives after nextFrame pop")
+
+	// Subsequent Write still reports the remote StreamError without double-completing.
+	n2, err2 := str.Write([]byte("world"))
+	require.Zero(t, n2)
+	require.ErrorIs(t, err2, &StreamError{StreamID: streamID, ErrorCode: 77, Remote: true})
+	require.Equal(t, 1, completedCount)
+}

@@ -4,6 +4,7 @@ package trie
 // Modify from https://github.com/openacid/succinct/blob/d4684c35d123f7528b14e03c24327231723db704/sskv.go
 
 import (
+	"runtime"
 	"sort"
 	"strings"
 	"unicode/utf8"
@@ -23,6 +24,12 @@ type DomainSet struct {
 	leaves, labelBitmap []uint64
 	labels              []byte
 	ranks, selects      []int32
+	backing             any
+}
+
+// IsMapped reports whether ss is backed by a read-only memory-mapped flat file.
+func (ss *DomainSet) IsMapped() bool {
+	return ss != nil && ss.backing != nil
 }
 
 type qElt struct{ s, e int }
@@ -147,6 +154,12 @@ func (ss *DomainSet) Has(key string) bool {
 	if ss == nil {
 		return false
 	}
+	matched := ss.has(key)
+	runtime.KeepAlive(ss)
+	return matched
+}
+
+func (ss *DomainSet) has(key string) bool {
 	for i := 0; i < len(key); i++ {
 		if key[i] >= utf8.RuneSelf {
 			// The set is built with rune-wise reversal, which only matches
@@ -276,6 +289,7 @@ func (ss *DomainSet) keys(f func(key string, nodeId int) bool) {
 	}
 
 	traverse(0, 0)
+	runtime.KeepAlive(ss)
 	return
 }
 

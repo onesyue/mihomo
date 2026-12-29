@@ -4,10 +4,11 @@ import (
 	"bytes"
 	"io"
 	"log/slog"
-	"github.com/metacubex/http"
 	"os"
 	"strconv"
 	"testing"
+
+	"github.com/metacubex/http"
 
 	"github.com/metacubex/quic-go"
 	"github.com/metacubex/quic-go/http3/qlog"
@@ -158,10 +159,10 @@ func TestResponseWriterHTTPStream(t *testing.T) {
 		rw := newTestResponseWriter(t)
 		rw.Header().Set("Capsule-Protocol", "?1")
 		rw.WriteHeader(http.StatusOK)
-		str, err := rw.HTTPStream()
-		require.NoError(t, err)
+		str := rw.HTTPStream()
+		require.NotNil(t, str)
 		require.PanicsWithValue(t, "http3: WriteHeader called after HTTPStream", func() { rw.WriteHeader(http.StatusOK) })
-		_, err = str.Write([]byte("foobar"))
+		_, err := str.Write([]byte("foobar"))
 		require.NoError(t, err)
 		n, err := rw.Write([]byte("raboof"))
 		require.ErrorIs(t, err, http.ErrHijacked)
@@ -175,11 +176,11 @@ func TestResponseWriterHTTPStream(t *testing.T) {
 
 	t.Run("without WriteHeader", func(t *testing.T) {
 		rw := newTestResponseWriter(t)
-		str, err := rw.HTTPStream()
-		require.NoError(t, err)
+		str := rw.HTTPStream()
+		require.NotNil(t, str)
 		require.Zero(t, rw.buf.Len())
 		require.PanicsWithValue(t, "http3: WriteHeader called after HTTPStream", func() { rw.WriteHeader(http.StatusOK) })
-		_, err = str.Write([]byte("foobar"))
+		_, err := str.Write([]byte("foobar"))
 		require.EqualError(t, err, "http3: invalid use of Stream.Write before sending the response header")
 		require.EqualError(t,
 			str.TryWriteAll([]byte("foobar")),
@@ -195,9 +196,9 @@ func TestResponseWriterHTTPStream(t *testing.T) {
 		rw.WriteHeader(http.StatusEarlyHints)
 		l := rw.buf.Len()
 		require.NotZero(t, l)
-		str, err := rw.HTTPStream()
-		require.NoError(t, err)
-		_, err = str.Write([]byte("foobar"))
+		str := rw.HTTPStream()
+		require.NotNil(t, str)
+		_, err := str.Write([]byte("foobar"))
 		require.EqualError(t, err, "http3: invalid use of Stream.Write before sending the response header")
 		require.Equal(t, l, rw.buf.Len())
 	})
@@ -205,34 +206,20 @@ func TestResponseWriterHTTPStream(t *testing.T) {
 	t.Run("after writing the response body", func(t *testing.T) {
 		rw := newTestResponseWriter(t)
 		rw.Write([]byte("foobar"))
-		// the DATA frame is queued
-		_, err := rw.HTTPStream()
-		require.EqualError(t, err, "http3: invalid use of HTTPStream after writing the response body")
-		// the DATA frame was sent
-		rw.Flush()
-		_, err = rw.HTTPStream()
-		require.EqualError(t, err, "http3: invalid use of HTTPStream after writing the response body")
-		require.False(t, rw.wasStreamHijacked())
+		str := rw.HTTPStream()
+		require.NotNil(t, str)
+		require.True(t, rw.wasStreamHijacked())
 	})
 
-	t.Run("retry after a failed write", func(t *testing.T) {
+	t.Run("flush failure still hijacks stream", func(t *testing.T) {
 		mockCtrl := gomock.NewController(t)
 		qstr := NewMockDatagramStream(mockCtrl)
 		qstr.EXPECT().StreamID().Return(quic.StreamID(42)).AnyTimes()
-		gomock.InOrder(
-			qstr.EXPECT().Write(gomock.Any()).Return(0, os.ErrDeadlineExceeded),
-			qstr.EXPECT().Write(gomock.Any()).DoAndReturn(func(b []byte) (int, error) { return len(b), nil }),
-		)
+		qstr.EXPECT().Write(gomock.Any()).Return(0, os.ErrDeadlineExceeded)
 		rw := newResponseWriter(newStream(qstr, nil, nil, nil, nil), nil, false, nil)
 		rw.WriteHeader(http.StatusOK)
 
-		str, err := rw.HTTPStream()
-		require.ErrorIs(t, err, os.ErrDeadlineExceeded)
-		require.Nil(t, str)
-		require.False(t, rw.wasStreamHijacked())
-
-		str, err = rw.HTTPStream()
-		require.NoError(t, err)
+		str := rw.HTTPStream()
 		require.NotNil(t, str)
 		require.True(t, rw.wasStreamHijacked())
 	})

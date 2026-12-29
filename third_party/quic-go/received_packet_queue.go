@@ -109,12 +109,16 @@ func (q *receivedPacketQueue) Clear() {
 
 	for !q.main.Empty() {
 		p := q.main.PopFront()
-		p.buffer.Decrement()
-		p.buffer.MaybeRelease()
+		if p.buffer != nil {
+			p.buffer.Decrement()
+			p.buffer.MaybeRelease()
+		}
 	}
 	for !q.side.Empty() {
 		p := q.side.PopFront()
-		p.buffer.Decrement()
-		p.buffer.MaybeRelease()
+		if p.buffer != nil {
+			p.buffer.Decrement()
+			p.buffer.MaybeRelease()
+		}
 	}
 }

@@ -133,3 +133,56 @@ func TestSendConnRemoteAddrChange(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "lorem ipsum", string(b[:n]))
 }
+
+func TestSendConnAtomicGSOErrorCrossFamilySetRemoteAddrAndMigrationReset(t *testing.T) {
+	v4AddrPort1 := &net.UDPAddr{IP: net.IPv4(192, 168, 1, 10), Port: 443}
+	v4AddrPort2 := &net.UDPAddr{IP: net.IPv4(192, 168, 1, 10), Port: 8443}
+	v4OtherIP := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 20), Port: 443}
+	v6Addr := &net.UDPAddr{IP: net.ParseIP("2001:db8::42"), Port: 443}
+
+	rawConn := NewMockRawConn(gomock.NewController(t))
+	rawConn.EXPECT().LocalAddr().Return(&net.UDPAddr{IP: net.IPv4zero, Port: 0})
+	rawConn.EXPECT().capabilities().Return(connCapabilities{GSO: true}).AnyTimes()
+	rawConn.EXPECT().WritePacket(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(4, nil).AnyTimes()
+
+	piV4 := packetInfo{addr: netip.AddrFrom4([4]byte{10, 0, 0, 2}), ifIndex: 1}
+	c := newSendConn(rawConn, v4AddrPort1, piV4, utils.DefaultLogger)
+
+	// Concurrent atomic gotGSOError reads/writes under -race.
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 200 {
+			c.gotGSOError.Store(true)
+			_ = c.Write([]byte("ping"), 0, protocol.ECNUnsupported)
+			c.gotGSOError.Store(false)
+		}
+	}()
+	for range 200 {
+		_ = c.capabilities()
+	}
+	<-done
+
+	// Same-IP NAT port rebind preserves gotGSOError; cross-IP migration resets it.
+	c.gotGSOError.Store(true)
+	require.False(t, c.capabilities().GSO)
+	c.ChangeRemoteAddr(v4AddrPort2, piV4)
+	require.False(t, c.capabilities().GSO, "same-IP port rebind must keep gotGSOError latched")
+
+	c.ChangeRemoteAddr(v4OtherIP, piV4)
+	require.True(t, c.capabilities().GSO, "cross-IP migration in ChangeRemoteAddr must reset gotGSOError")
+
+	// SetRemoteAddr preserves same-family OOB but strips incompatible cross-family OOB.
+	if runtime.GOOS != "windows" {
+		require.NotEmpty(t, c.remoteAddrInfo.Load().oob)
+		c.gotGSOError.Store(true)
+		c.SetRemoteAddr(&net.UDPAddr{IP: net.IPv4(198, 51, 100, 20), Port: 9443})
+		require.NotEmpty(t, c.remoteAddrInfo.Load().oob, "same-family SetRemoteAddr should preserve local pktinfo OOB")
+		require.False(t, c.capabilities().GSO)
+	}
+
+	c.gotGSOError.Store(true)
+	c.SetRemoteAddr(v6Addr)
+	require.Empty(t, c.remoteAddrInfo.Load().oob, "cross-family SetRemoteAddr must not copy IPv4 OOB onto IPv6 remote")
+	require.True(t, c.capabilities().GSO, "cross-IP SetRemoteAddr must reset gotGSOError")
+}

@@ -589,6 +589,7 @@ func Shutdown() {
 	dns.ReCreateServer("", nil, nil)
 	tproxy.CleanupTProxyIPTables()
 	resolver.StoreFakePoolState()
+	_ = cachefile.FlushDefaultFakeIPPending()
 
 	log.Warnln("Mihomo shutting down")
 }

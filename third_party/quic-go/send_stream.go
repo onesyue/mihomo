@@ -253,30 +253,37 @@ func (s *SendStream) write(p []byte, limiter func(int) int) (bool /* is newly co
 		notifiedSender bool
 	)
 	for {
-		if s.writeLimited {
+		if s.writeLimited || s.resetErr != nil || s.shutdownErr != nil {
 			bytesWritten = len(p) - len(s.dataForWriting)
 			s.dataForWriting = nil
 			break
 		}
-		var copied bool
-		var deadline monotime.Time
+		var (
+			copied              bool
+			bufferedBytes       int
+			bufferedStartOffset protocol.ByteCount
+			deadline            monotime.Time
+		)
 		// As soon as dataForWriting becomes smaller than a certain size x, we copy all the data to a STREAM frame (s.nextFrame),
 		// which can then be popped the next time we assemble a packet.
 		// This allows us to return Write() when all data but x bytes have been sent out.
 		// When the user now calls Close(), this is much more likely to happen before we popped that last STREAM frame,
 		// allowing us to set the FIN bit on that frame (instead of sending an empty STREAM frame with FIN).
 		if s.canBufferStreamFrame() && len(s.dataForWriting) > 0 {
+			bufferedBytes = len(s.dataForWriting)
+			bufferedStartOffset = s.writeOffset
 			if s.nextFrame == nil {
 				f := wire.GetStreamFrame()
 				f.Offset = s.writeOffset
 				f.StreamID = s.streamID
 				f.DataLenPresent = true
-				f.Data = f.Data[:len(s.dataForWriting)]
+				f.Data = f.Data[:bufferedBytes]
 				copy(f.Data, s.dataForWriting)
 				s.nextFrame = f
 			} else {
 				l := len(s.nextFrame.Data)
-				s.nextFrame.Data = s.nextFrame.Data[:l+len(s.dataForWriting)]
+				bufferedStartOffset += protocol.ByteCount(l)
+				s.nextFrame.Data = s.nextFrame.Data[:l+bufferedBytes]
 				copy(s.nextFrame.Data[l:], s.dataForWriting)
 			}
 			s.dataForWriting = nil
@@ -297,7 +304,7 @@ func (s *SendStream) write(p []byte, limiter func(int) int) (bool /* is newly co
 					deadlineTimer.Reset(monotime.Until(deadline))
 				}
 			}
-			if s.dataForWriting == nil || s.shutdownErr != nil || s.resetErr != nil {
+			if s.dataForWriting == nil {
 				break
 			}
 		}
@@ -309,6 +316,14 @@ func (s *SendStream) write(p []byte, limiter func(int) int) (bool /* is newly co
 		}
 		if copied {
 			s.mutex.Lock()
+			if s.resetErr != nil || s.shutdownErr != nil {
+				endOffset := s.writeOffset
+				if s.nextFrame != nil {
+					endOffset += s.nextFrame.DataLen()
+				}
+				accepted := int(max(0, min(protocol.ByteCount(bufferedBytes), endOffset-bufferedStartOffset)))
+				bytesWritten = len(p) - bufferedBytes + accepted
+			}
 			break
 		}
 		if deadline.IsZero() {
@@ -322,15 +337,18 @@ func (s *SendStream) write(p []byte, limiter func(int) int) (bool /* is newly co
 		s.mutex.Lock()
 	}
 
+	if bytesWritten == len(p) {
+		if s.resetErr != nil && !s.finishedWriting {
+			s.cancellationFlagged = true
+		}
+		return s.isNewlyCompleted(), bytesWritten, nil
+	}
 	if s.resetErr != nil {
 		s.cancellationFlagged = true
 		return s.isNewlyCompleted(), bytesWritten, s.resetErr
 	}
 	if s.shutdownErr != nil {
 		return false, bytesWritten, s.shutdownErr
-	}
-	if bytesWritten == len(p) {
-		return false, bytesWritten, nil
 	}
 	if s.writeLimited {
 		return false, bytesWritten, ErrWriteLimitReached

@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
-	"github.com/metacubex/tls"
 	"errors"
 	"fmt"
 	"net"
@@ -14,6 +13,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/metacubex/tls"
 
 	"github.com/metacubex/quic-go/internal/ackhandler"
 	"github.com/metacubex/quic-go/internal/handshake"
@@ -2967,6 +2968,7 @@ func TestConnectionVersionNegotiationInvalidPackets(t *testing.T) {
 	requireDropped(vnp, qlog.PacketDropUnexpectedVersion)
 
 	// unparseable, since it's missing 2 bytes
+	vnp = getVersionNegotiationPacket(tc.destConnID, tc.srcConnID, []protocol.Version{1234})
 	vnp.data = vnp.data[:len(vnp.data)-2]
 	requireDropped(vnp, qlog.PacketDropHeaderParseError)
 
@@ -3727,4 +3729,81 @@ func testConnectionDatagrams(t *testing.T, enabled bool) {
 	d, err = tc.conn.ReceiveDatagram(ctx)
 	require.NoError(t, err)
 	require.Equal(t, []byte("bar"), d)
+}
+
+func TestConnectionBufferReleasesOnEarlyReturnVersionNegOverflowAndTeardown(t *testing.T) {
+	mockCtrl := gomock.NewController(t)
+	unpacker := NewMockUnpacker(mockCtrl)
+	tc := newClientTestConnection(t, mockCtrl, nil, false, connectionOptUnpacker(unpacker))
+
+	// 1) Version Negotiation packet decrements and releases its packetBuffer.
+	vnp := getVersionNegotiationPacket(tc.destConnID, tc.srcConnID, []protocol.Version{1234, protocol.Version1})
+	vnpBuf := vnp.buffer
+	require.Equal(t, 1, vnpBuf.refCount)
+	_, err := tc.conn.handleOnePacket(vnp, 0, activePathID)
+	require.NoError(t, err)
+	require.Zero(t, vnpBuf.refCount)
+
+	// 2) Early error return from handleOnePacket (CONNECTION_CLOSE) releases packetBuffer.
+	ccfBytes, err := (&wire.ConnectionCloseFrame{ErrorCode: uint64(qerr.InternalError)}).Append(nil, protocol.Version1)
+	require.NoError(t, err)
+	shortPkt := getShortHeaderPacket(t, tc.remoteAddr, tc.srcConnID, 1, ccfBytes)
+	shortBuf := shortPkt.buffer
+	require.Equal(t, 1, shortBuf.refCount)
+	unpacker.EXPECT().UnpackShortHeader(gomock.Any(), gomock.Any()).Return(
+		protocol.PacketNumber(1), protocol.PacketNumberLen2, protocol.KeyPhaseZero, ccfBytes, nil,
+	)
+	_, err = tc.conn.handleOnePacket(shortPkt, 0, activePathID)
+	require.Error(t, err)
+	require.Zero(t, shortBuf.refCount, "early CONNECTION_CLOSE return must release packetBuffer")
+
+	// 3) Undecryptable queue overflow drops excess packetBuffer immediately, and teardown releases queued buffers.
+	hdr := &wire.ExtendedHeader{
+		Header: wire.Header{
+			Type:             protocol.PacketTypeHandshake,
+			DestConnectionID: tc.srcConnID,
+			SrcConnectionID:  tc.destConnID,
+			Version:          protocol.Version1,
+			Length:           16,
+		},
+		PacketNumberLen: protocol.PacketNumberLen2,
+	}
+	queuedBufs := make([]*packetBuffer, 0, protocol.MaxUndecryptablePackets)
+	for range protocol.MaxUndecryptablePackets {
+		pkt := getLongHeaderPacket(t, tc.remoteAddr, hdr, make([]byte, 14))
+		queuedBufs = append(queuedBufs, pkt.buffer)
+		unpacker.EXPECT().UnpackLongHeader(gomock.Any(), gomock.Any()).Return(nil, handshake.ErrKeysNotYetAvailable)
+		_, err := tc.conn.handleOnePacket(pkt, 0, activePathID)
+		require.NoError(t, err)
+	}
+	for _, qb := range queuedBufs {
+		require.Equal(t, 1, qb.refCount)
+	}
+
+	overflowPkt := getLongHeaderPacket(t, tc.remoteAddr, hdr, make([]byte, 14))
+	overflowBuf := overflowPkt.buffer
+	unpacker.EXPECT().UnpackLongHeader(gomock.Any(), gomock.Any()).Return(nil, handshake.ErrKeysNotYetAvailable)
+	_, err = tc.conn.handleOnePacket(overflowPkt, 0, activePathID)
+	require.NoError(t, err)
+	require.Zero(t, overflowBuf.refCount, "overflow undecryptable packet must release its packetBuffer")
+
+	tc.conn.releaseUndecryptablePackets()
+	for _, qb := range queuedBufs {
+		require.Zero(t, qb.refCount, "teardown must release all queued undecryptable packetBuffers")
+	}
+
+	// 4) receivedPacketQueue.Clear() tolerates synthetic nil-buffer test packets alongside pooled buffers.
+	var q receivedPacketQueue
+	active := &pathReceiver{}
+	side := &pathReceiver{id: 1}
+	q.Init(active)
+	mainBuf := getPacketBuffer()
+	sideBuf := getPacketBuffer()
+	require.True(t, q.Push(receivedPacket{data: []byte{1}}, active))
+	require.True(t, q.Push(receivedPacket{data: []byte{2}, buffer: mainBuf}, active))
+	require.True(t, q.Push(receivedPacket{data: []byte{3}}, side))
+	require.True(t, q.Push(receivedPacket{data: []byte{4}, buffer: sideBuf}, side))
+	q.Clear()
+	require.Zero(t, mainBuf.refCount)
+	require.Zero(t, sideBuf.refCount)
 }
