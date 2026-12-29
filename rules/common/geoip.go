@@ -233,8 +233,15 @@ func NewDNSGEOIP(country, adapter string, isSrc, noResolveIP, allowSeed bool) (*
 	}
 
 	if err := geodata.InitGeoIPWithDNSSeed(seed); err != nil {
-		log.Errorln("can't initial GeoIP: %s", err)
-		return nil, err
+		if !seed && allowSeed && geodata.UseDNSGeoIPSeed(country) {
+			seed = true
+			geoip.dnsSource.seed = true
+			err = geodata.InitGeoIPWithDNSSeed(true)
+		}
+		if err != nil {
+			log.Errorln("can't initial GeoIP: %s", err)
+			return nil, err
+		}
 	}
 
 	if geodata.GeodataMode() {

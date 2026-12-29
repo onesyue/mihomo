@@ -727,6 +727,7 @@ type hy2HandshakeStreamConn struct {
 	initPktsRecv  uint64
 	firstReadDone atomic.Bool
 	evicted       atomic.Bool
+	closed        atomic.Bool
 }
 
 func newHY2HandshakeStreamConn(c net.Conn, owner *Hysteria2, qc *quic.Conn, threshold time.Duration) net.Conn {
@@ -745,6 +746,14 @@ func newHY2HandshakeStreamConn(c net.Conn, owner *Hysteria2, qc *quic.Conn, thre
 
 func (s *hy2HandshakeStreamConn) Upstream() any {
 	return s.Conn
+}
+
+func (s *hy2HandshakeStreamConn) Close() error {
+	err := s.Conn.Close()
+	if s.closed.CompareAndSwap(false, true) && s.owner != nil {
+		s.owner.releaseActivity()
+	}
+	return err
 }
 
 func (s *hy2HandshakeStreamConn) NeedHandshake() bool {

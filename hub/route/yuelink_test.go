@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/netip"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -539,4 +540,151 @@ func TestYueLinkNetworkResetRoutesGuardPreWarmBehindRecoveryReadiness(t *testing
 	require.Eventually(t, func() bool {
 		return stub.prewarms.Load() == 2
 	}, time.Second, 5*time.Millisecond)
+}
+
+func TestYueLinkMemoryScavengeRouteAuthCooldownAndConcurrentRace(t *testing.T) {
+	resetScavenger := func() {
+		yueLinkDefaultMemoryScavenger.mu.Lock()
+		yueLinkDefaultMemoryScavenger.running = false
+		yueLinkDefaultMemoryScavenger.lastScavengeAt = time.Time{}
+		yueLinkDefaultMemoryScavenger.cooldown = yueLinkMemoryScavengeCooldown
+		yueLinkDefaultMemoryScavenger.now = nil
+		yueLinkDefaultMemoryScavenger.collect = nil
+		yueLinkDefaultMemoryScavenger.mu.Unlock()
+	}
+	resetScavenger()
+	t.Cleanup(resetScavenger)
+
+	require.Equal(t, 30*time.Second, yueLinkMemoryScavengeCooldown)
+
+	mux := router(false, "scavenge-secret", "", Cors{})
+
+	// 1) Unauthenticated request must return 401 Unauthorized.
+	unauthRec := httptest.NewRecorder()
+	mux.ServeHTTP(unauthRec, httptest.NewRequest(http.MethodPost, "/yuelink/memory/scavenge", nil))
+	require.Equal(t, http.StatusUnauthorized, unauthRec.Code)
+
+	// 2) Non-POST methods must return 405 Method Not Allowed.
+	for _, method := range []string{http.MethodGet, http.MethodPut, http.MethodDelete} {
+		req := httptest.NewRequest(method, "/yuelink/memory/scavenge", nil)
+		req.Header.Set("Authorization", "Bearer scavenge-secret")
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		require.Equal(t, http.StatusMethodNotAllowed, rec.Code)
+	}
+
+	// 3) First authenticated POST runs real runtime.GC() + debug.FreeOSMemory()
+	//    and returns 200 OK with status="ok", heap_inuse_bytes, and heap_released_bytes.
+	var clockMu sync.Mutex
+	fakeNow := time.Date(2026, 12, 29, 8, 0, 0, 0, time.UTC)
+	var realCollectCalls atomic.Int32
+	yueLinkDefaultMemoryScavenger.mu.Lock()
+	yueLinkDefaultMemoryScavenger.now = func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return fakeNow
+	}
+	yueLinkDefaultMemoryScavenger.mu.Unlock()
+
+	callScavenge := func() (*httptest.ResponseRecorder, map[string]any) {
+		req := httptest.NewRequest(http.MethodPost, "/yuelink/memory/scavenge", nil)
+		req.Header.Set("Authorization", "Bearer scavenge-secret")
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		require.Equal(t, http.StatusOK, rec.Code)
+		var raw map[string]any
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &raw))
+		return rec, raw
+	}
+
+	_, firstBody := callScavenge()
+	require.Equal(t, "ok", firstBody["status"])
+	inuseVal, hasInuse := firstBody["heap_inuse_bytes"].(float64)
+	_, hasReleased := firstBody["heap_released_bytes"].(float64)
+	require.True(t, hasInuse, "ok response must include heap_inuse_bytes")
+	require.True(t, hasReleased, "ok response must include heap_released_bytes")
+	require.Greater(t, inuseVal, float64(0))
+
+	// 4) Immediate repeat call and +29s call within the 30s cooldown return
+	//    200 OK {"status":"throttled"} as cheap O(1) no-ops.
+	yueLinkDefaultMemoryScavenger.mu.Lock()
+	yueLinkDefaultMemoryScavenger.collect = func() {
+		realCollectCalls.Add(1)
+	}
+	yueLinkDefaultMemoryScavenger.mu.Unlock()
+
+	_, secondBody := callScavenge()
+	require.Equal(t, map[string]any{"status": "throttled"}, secondBody)
+	require.Zero(t, realCollectCalls.Load())
+
+	clockMu.Lock()
+	fakeNow = fakeNow.Add(29 * time.Second)
+	clockMu.Unlock()
+	_, at29sBody := callScavenge()
+	require.Equal(t, map[string]any{"status": "throttled"}, at29sBody)
+	require.Zero(t, realCollectCalls.Load())
+
+	// 5) Once 30s cooldown elapses, the next POST is admitted again.
+	clockMu.Lock()
+	fakeNow = fakeNow.Add(time.Second)
+	clockMu.Unlock()
+	_, at30sBody := callScavenge()
+	require.Equal(t, "ok", at30sBody["status"])
+	require.Equal(t, int32(1), realCollectCalls.Load())
+
+	// 6) Concurrent burst under -race: while one admitted scavenge is running,
+	//    15 concurrent callers return {"status":"throttled"} immediately without blocking.
+	clockMu.Lock()
+	fakeNow = fakeNow.Add(31 * time.Second)
+	clockMu.Unlock()
+
+	collectStarted := make(chan struct{})
+	releaseCollect := make(chan struct{})
+	var burstCollects atomic.Int32
+	yueLinkDefaultMemoryScavenger.mu.Lock()
+	yueLinkDefaultMemoryScavenger.collect = func() {
+		burstCollects.Add(1)
+		close(collectStarted)
+		<-releaseCollect
+	}
+	yueLinkDefaultMemoryScavenger.mu.Unlock()
+
+	const workers = 16
+	var okCount, throttledCount atomic.Int32
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, body := callScavenge()
+		if body["status"] == "ok" {
+			okCount.Add(1)
+		} else if body["status"] == "throttled" {
+			throttledCount.Add(1)
+		}
+	}()
+
+	<-collectStarted
+
+	var fastWG sync.WaitGroup
+	startFast := time.Now()
+	for range workers - 1 {
+		fastWG.Add(1)
+		go func() {
+			defer fastWG.Done()
+			_, body := callScavenge()
+			if body["status"] == "ok" {
+				okCount.Add(1)
+			} else if body["status"] == "throttled" {
+				throttledCount.Add(1)
+			}
+		}()
+	}
+	fastWG.Wait()
+	require.Less(t, time.Since(startFast), 100*time.Millisecond, "throttled callers must not block on in-flight GC")
+	require.Equal(t, int32(workers-1), throttledCount.Load())
+
+	close(releaseCollect)
+	wg.Wait()
+	require.Equal(t, int32(1), okCount.Load())
+	require.Equal(t, int32(1), burstCollects.Load())
 }

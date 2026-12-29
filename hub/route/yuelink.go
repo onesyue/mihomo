@@ -5,10 +5,13 @@ import (
 	"net"
 	"net/netip"
 	"net/url"
+	"runtime"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/metacubex/chi"
 	"github.com/metacubex/chi/render"
@@ -51,6 +54,7 @@ func RegisterYueLinkRoutes(r chi.Router) {
 	r.Post("/yuelink/recovery/probe", yueLinkRecoveryEngine.ServeHTTP)
 	r.Post("/yuelink/recovery/quic-dns-reset", postYueLinkQuicDNSReset)
 	r.Post("/yuelink/network/changed", postYueLinkNetworkChanged)
+	r.Post("/yuelink/memory/scavenge", postYueLinkMemoryScavenge)
 	r.Get("/yuelink/diagnostics", getYueLinkDiagnostics)
 	r.Get("/yuelink/rules/match", getYueLinkRuleMatch)
 }
@@ -376,4 +380,91 @@ func postYueLinkNetworkChanged(w http.ResponseWriter, r *http.Request) {
 	networkChangeConnSweeper.enqueue(stale)
 	preWarmActiveOutboundsIfReady()
 	render.NoContent(w, r)
+}
+
+const yueLinkMemoryScavengeCooldown = 30 * time.Second
+
+type yueLinkMemoryScavengeOKResponse struct {
+	Status            string `json:"status"`
+	HeapInuseBytes    uint64 `json:"heap_inuse_bytes"`
+	HeapReleasedBytes uint64 `json:"heap_released_bytes"`
+}
+
+type yueLinkMemoryScavengeThrottledResponse struct {
+	Status string `json:"status"`
+}
+
+type yueLinkMemoryScavenger struct {
+	mu             sync.Mutex
+	running        bool
+	lastScavengeAt time.Time
+	cooldown       time.Duration
+	now            func() time.Time
+	collect        func()
+}
+
+var yueLinkDefaultMemoryScavenger = &yueLinkMemoryScavenger{
+	cooldown: yueLinkMemoryScavengeCooldown,
+}
+
+func (s *yueLinkMemoryScavenger) clock() time.Time {
+	if s.now != nil {
+		return s.now()
+	}
+	return time.Now()
+}
+
+func (s *yueLinkMemoryScavenger) effectiveCooldown() time.Duration {
+	if s.cooldown > 0 {
+		return s.cooldown
+	}
+	return yueLinkMemoryScavengeCooldown
+}
+
+func (s *yueLinkMemoryScavenger) tryScavenge() (admitted bool, heapInuse uint64, heapReleased uint64) {
+	s.mu.Lock()
+	now := s.clock()
+	if s.running || (!s.lastScavengeAt.IsZero() && now.Sub(s.lastScavengeAt) < s.effectiveCooldown()) {
+		s.mu.Unlock()
+		return false, 0, 0
+	}
+	s.running = true
+	s.lastScavengeAt = now
+	collectFn := s.collect
+	s.mu.Unlock()
+
+	defer func() {
+		s.mu.Lock()
+		if end := s.clock(); end.After(s.lastScavengeAt) {
+			s.lastScavengeAt = end
+		}
+		s.running = false
+		s.mu.Unlock()
+	}()
+
+	if collectFn != nil {
+		collectFn()
+	} else {
+		runtime.GC()
+		debug.FreeOSMemory()
+	}
+
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	return true, ms.HeapInuse, ms.HeapReleased
+}
+
+func postYueLinkMemoryScavenge(w http.ResponseWriter, r *http.Request) {
+	admitted, heapInuse, heapReleased := yueLinkDefaultMemoryScavenger.tryScavenge()
+	if !admitted {
+		render.JSON(w, r, yueLinkMemoryScavengeThrottledResponse{
+			Status: "throttled",
+		})
+		return
+	}
+	render.JSON(w, r, yueLinkMemoryScavengeOKResponse{
+		Status:            "ok",
+		HeapInuseBytes:    heapInuse,
+		HeapReleasedBytes: heapReleased,
+	})
 }

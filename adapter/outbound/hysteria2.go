@@ -70,7 +70,8 @@ const (
 	defaultHY2InitialCWNDPackets    = 32
 	iosDefaultHY2InitialCWNDPackets = 32
 
-	hy2PreWarmTimeout = 4 * time.Second
+	hy2PreWarmTimeout            = 4 * time.Second
+	defaultHY2IdleSessionTimeout = 90 * time.Second
 )
 
 func normalizeHY2InitialCWND(goos string, cwnd int) int {
@@ -164,7 +165,10 @@ func clampHY2ReceiveWindowsForGOOS(goos string, cfg *quic.Config) {
 	}
 }
 
-var errHY2TransportReset = errors.New("network changed")
+var (
+	errHY2TransportReset       = errors.New("network changed")
+	errHY2IdleSessionScavenged = errors.New("idle session scavenged")
+)
 
 var (
 	_ C.TransportResetter  = (*Hysteria2)(nil)
@@ -205,6 +209,161 @@ type Hysteria2 struct {
 	probeTraceMu     sync.Mutex
 	probeWaiters     []*probestage.Trace
 	activeOfferTrace *probestage.Trace
+
+	activeConns        atomic.Int32
+	lastActiveUnixNano atomic.Int64
+	idleSessionTimeout time.Duration
+	scavengeMu         sync.RWMutex
+	scavengeClosed     bool
+	idleTimerMu        sync.Mutex
+	idleTimer          *time.Timer
+	idleTimerStopped   bool
+}
+
+type hy2TrackedPacketConn struct {
+	C.PacketConn
+	owner  *Hysteria2
+	closed atomic.Bool
+}
+
+func (c *hy2TrackedPacketConn) Upstream() any {
+	return c.PacketConn
+}
+
+func (c *hy2TrackedPacketConn) WriterReplaceable() bool {
+	return true
+}
+
+func (c *hy2TrackedPacketConn) ReaderReplaceable() bool {
+	return true
+}
+
+func (c *hy2TrackedPacketConn) AddRef(ref any) {
+	if ar, ok := c.PacketConn.(AddRef); ok {
+		ar.AddRef(ref)
+	}
+}
+
+func (c *hy2TrackedPacketConn) Close() error {
+	err := c.PacketConn.Close()
+	if c.closed.CompareAndSwap(false, true) && c.owner != nil {
+		c.owner.releaseActivity()
+	}
+	return err
+}
+
+func (h *Hysteria2) effectiveIdleSessionTimeout() time.Duration {
+	if h == nil {
+		return 0
+	}
+	return h.idleSessionTimeout
+}
+
+func (h *Hysteria2) acquireActivity() {
+	if h == nil {
+		return
+	}
+	h.stopIdleTimer()
+	h.scavengeMu.RLock()
+	h.activeConns.Add(1)
+	h.lastActiveUnixNano.Store(time.Now().UnixNano())
+	h.scavengeMu.RUnlock()
+}
+
+func (h *Hysteria2) releaseActivity() {
+	if h == nil {
+		return
+	}
+	now := time.Now().UnixNano()
+	h.lastActiveUnixNano.Store(now)
+	if h.activeConns.Add(-1) != 0 {
+		return
+	}
+	h.lastActiveUnixNano.Store(time.Now().UnixNano())
+	h.maybeArmIdleTimer()
+}
+
+func (h *Hysteria2) maybeArmIdleTimer() {
+	if h == nil || h.activeConns.Load() > 0 {
+		return
+	}
+	idleTimeout := h.effectiveIdleSessionTimeout()
+	if idleTimeout <= 0 {
+		return
+	}
+	if qc := h.activeQuicConn.Load(); qc != nil && qc.Context().Err() == nil {
+		h.armIdleTimer(idleTimeout)
+	}
+}
+
+func (h *Hysteria2) armIdleTimer(delay time.Duration) {
+	if h == nil || delay <= 0 {
+		return
+	}
+	h.idleTimerMu.Lock()
+	defer h.idleTimerMu.Unlock()
+	if h.idleTimerStopped {
+		return
+	}
+	if h.idleTimer != nil {
+		h.idleTimer.Stop()
+	}
+	h.idleTimer = time.AfterFunc(delay, h.scavengeIdleTransport)
+}
+
+func (h *Hysteria2) stopIdleTimer() {
+	if h == nil {
+		return
+	}
+	h.idleTimerMu.Lock()
+	if h.idleTimer != nil {
+		h.idleTimer.Stop()
+		h.idleTimer = nil
+	}
+	h.idleTimerMu.Unlock()
+}
+
+func (h *Hysteria2) scavengeIdleTransport() {
+	if h == nil {
+		return
+	}
+	h.idleTimerMu.Lock()
+	if h.idleTimerStopped {
+		h.idleTimerMu.Unlock()
+		return
+	}
+	h.idleTimer = nil
+	h.idleTimerMu.Unlock()
+
+	h.scavengeMu.Lock()
+	if h.scavengeClosed || h.activeConns.Load() > 0 {
+		h.scavengeMu.Unlock()
+		return
+	}
+	idleTimeout := h.effectiveIdleSessionTimeout()
+	if idleTimeout <= 0 {
+		h.scavengeMu.Unlock()
+		return
+	}
+	if lastNano := h.lastActiveUnixNano.Load(); lastNano > 0 {
+		if elapsed := time.Duration(time.Now().UnixNano() - lastNano); elapsed < idleTimeout {
+			remaining := idleTimeout - elapsed
+			h.scavengeMu.Unlock()
+			if qc := h.activeQuicConn.Load(); qc != nil && qc.Context().Err() == nil {
+				h.armIdleTimer(remaining)
+			}
+			return
+		}
+	}
+	h.lastReactiveHopUnixNano.Store(0)
+	h.reactiveWatcherIdle.Store(false)
+	if h.client != nil {
+		_ = h.client.CloseWithError(errHY2IdleSessionScavenged)
+	}
+	if qc := h.activeQuicConn.Swap(nil); qc != nil {
+		_ = qc.CloseWithError(0, "idle session scavenged")
+	}
+	h.scavengeMu.Unlock()
 }
 
 func (h *Hysteria2) attachProbeTrace(ctx context.Context) func() {
@@ -665,6 +824,13 @@ type Hysteria2RealmOption struct {
 }
 
 func (h *Hysteria2) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.Conn, err error) {
+	h.acquireActivity()
+	transferred := false
+	defer func() {
+		if !transferred {
+			h.releaseActivity()
+		}
+	}()
 	h.maybeReactivePortHop(h.activeQuicConn.Load())
 	h.evictStaleQUICConn()
 	if detach := h.attachProbeTrace(ctx); detach != nil {
@@ -680,6 +846,7 @@ func (h *Hysteria2) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.
 		}
 		return nil, err
 	}
+	transferred = true
 	return NewConn(newHY2HandshakeStreamConn(c, h, h.activeQuicConn.Load(), h.effectiveDeadPathTimeout()), h), nil
 }
 
@@ -690,6 +857,13 @@ func (h *Hysteria2) ListenPacketContext(ctx context.Context, metadata *C.Metadat
 		}
 		return nil, err
 	}
+	h.acquireActivity()
+	transferred := false
+	defer func() {
+		if !transferred {
+			h.releaseActivity()
+		}
+	}()
 	h.maybeReactivePortHop(h.activeQuicConn.Load())
 	h.evictStaleQUICConn()
 	if detach := h.attachProbeTrace(ctx); detach != nil {
@@ -712,7 +886,11 @@ func (h *Hysteria2) ListenPacketContext(ctx context.Context, metadata *C.Metadat
 		}
 		return nil, err
 	}
-	return NewPacketConn(N.NewThreadSafePacketConn(pc), h), nil
+	transferred = true
+	return &hy2TrackedPacketConn{
+		PacketConn: NewPacketConn(N.NewThreadSafePacketConn(pc), h),
+		owner:      h,
+	}, nil
 }
 
 // PreWarmTransport proactively establishes the multiplexed QUIC 1-RTT + /auth
@@ -732,6 +910,8 @@ func (h *Hysteria2) PreWarmTransport(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	h.acquireActivity()
+	defer h.releaseActivity()
 	h.evictStaleQUICConn()
 	ctxAliveBeforeDial := ctx.Err() == nil
 	warmCtx, cancel := context.WithTimeout(ctx, hy2PreWarmTimeout)
@@ -757,18 +937,33 @@ func (h *Hysteria2) PreWarmTransport(ctx context.Context) error {
 // ListenPacketContext immediately establishes a fresh QUIC session and fresh
 // BBR congestion state.
 func (h *Hysteria2) ResetTransport() {
+	h.stopIdleTimer()
+	h.scavengeMu.Lock()
 	h.lastReactiveHopUnixNano.Store(0)
 	h.reactiveWatcherIdle.Store(false)
-	if qc := h.activeQuicConn.Swap(nil); qc != nil {
-		_ = qc.CloseWithError(0, "network changed")
-	}
 	if h.client != nil {
 		_ = h.client.CloseWithError(errHY2TransportReset)
 	}
+	if qc := h.activeQuicConn.Swap(nil); qc != nil {
+		_ = qc.CloseWithError(0, "network changed")
+	}
+	h.scavengeMu.Unlock()
 }
 
 // Close implements C.ProxyAdapter
 func (h *Hysteria2) Close() error {
+	h.idleTimerMu.Lock()
+	h.idleTimerStopped = true
+	if h.idleTimer != nil {
+		h.idleTimer.Stop()
+		h.idleTimer = nil
+	}
+	h.idleTimerMu.Unlock()
+
+	h.scavengeMu.Lock()
+	h.scavengeClosed = true
+	h.scavengeMu.Unlock()
+
 	h.watcherMu.Lock()
 	h.closed = true
 	qc := h.activeQuicConn.Swap(nil)
@@ -805,9 +1000,10 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
 			RoutingMark:  option.RoutingMark,
 			Prefer:       option.IPVersion,
 		}),
-		option:          &option,
-		deadPathTimeout: hy2DeadPathTimeout,
-		reactiveWakeCh:  make(chan struct{}, 1),
+		option:             &option,
+		deadPathTimeout:    hy2DeadPathTimeout,
+		idleSessionTimeout: defaultHY2IdleSessionTimeout,
+		reactiveWakeCh:     make(chan struct{}, 1),
 	}
 	outbound.dialer = option.NewDialer(outbound.DialOptions())
 
@@ -958,6 +1154,7 @@ func NewHysteria2(option Hysteria2Option) (*Hysteria2, error) {
 						}()
 					}
 					outbound.watcherMu.Unlock()
+					outbound.maybeArmIdleTimer()
 				}
 			}
 			return pc, qc, err

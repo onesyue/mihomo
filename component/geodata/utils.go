@@ -249,10 +249,20 @@ func LoadDNSGeoIPMatcher(country string, seed bool, file string) (router.IPMatch
 }
 
 func ClearGeoSiteCache() {
+	geoSiteCacheEpoch.Add(1)
+	clearGeoSiteCachesOnly()
+}
+
+func clearGeoSiteCachesOnly() {
 	loadGeoSiteMatcherListSF.Reset()
 	loadGeoSiteMatcherSF.Reset()
 }
 
 func ClearGeoIPCache() {
+	geoIPCacheEpoch.Add(1)
+	clearGeoIPCachesOnly()
+}
+
+func clearGeoIPCachesOnly() {
 	loadGeoIPMatcherSF.Reset()
 }

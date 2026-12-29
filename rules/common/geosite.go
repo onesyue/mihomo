@@ -80,8 +80,14 @@ func NewGEOSITE(country string, adapter string) (*GEOSITE, error) {
 func NewDNSGEOSITE(country, adapter string, allowSeed bool) (*GEOSITE, error) {
 	seed := allowSeed && geodata.UseDNSGeoSiteSeed(country)
 	if err := geodata.InitGeoSiteWithDNSSeed(seed); err != nil {
-		log.Errorln("can't initial GeoSite: %s", err)
-		return nil, err
+		if !seed && allowSeed && geodata.UseDNSGeoSiteSeed(country) {
+			seed = true
+			err = geodata.InitGeoSiteWithDNSSeed(true)
+		}
+		if err != nil {
+			log.Errorln("can't initial GeoSite: %s", err)
+			return nil, err
+		}
 	}
 
 	geoSite := &GEOSITE{

@@ -383,6 +383,38 @@ func preHandleMetadata(metadata *C.Metadata) error {
 	return nil
 }
 
+func resolvePackageFromResolver(metadata *C.Metadata) (string, error) {
+	if process.DefaultPackageNameResolver == nil || metadata == nil {
+		return "", process.ErrPlatformNotSupport
+	}
+	lookup := *metadata
+	if !lookup.DstIP.IsValid() && lookup.RawDstAddr != nil {
+		switch a := lookup.RawDstAddr.(type) {
+		case *net.TCPAddr:
+			if a != nil {
+				if ip, ok := netip.AddrFromSlice(a.IP); ok {
+					lookup.DstIP = ip.Unmap()
+				}
+			}
+		case *net.UDPAddr:
+			if a != nil {
+				if ip, ok := netip.AddrFromSlice(a.IP); ok {
+					lookup.DstIP = ip.Unmap()
+				}
+			}
+		case interface{ AddrPort() netip.AddrPort }:
+			if ap := a.AddrPort(); ap.Addr().IsValid() {
+				lookup.DstIP = ap.Addr().Unmap()
+			}
+		}
+	}
+	pkg, err := process.FindPackageName(&lookup)
+	if err == nil && metadata.Uid == 0 && lookup.Uid != 0 {
+		metadata.Uid = lookup.Uid
+	}
+	return pkg, err
+}
+
 func resolveMetadata(metadata *C.Metadata) (proxy C.Proxy, rule C.Rule, err error) {
 	if metadata.SpecialProxy != "" {
 		var exist bool
@@ -424,22 +456,26 @@ func resolveMetadata(metadata *C.Metadata) (proxy C.Proxy, rule C.Rule, err erro
 					// normal check for process
 					uid, path, err := process.FindProcessName(metadata.NetWork.String(), metadata.SrcIP, int(metadata.SrcPort))
 					if err != nil {
-						log.Debugln("[Process] find process error for %s: %v", metadata.String(), err)
+						if pkg, pkgErr := resolvePackageFromResolver(metadata); pkgErr == nil && pkg != "" {
+							metadata.Process = pkg
+						} else {
+							log.Debugln("[Process] find process error for %s: %v", metadata.String(), err)
+						}
 					} else {
 						metadata.Process = filepath.Base(path)
 						metadata.ProcessPath = path
 						metadata.Uid = uid
 
-						if pkg, err := process.FindPackageName(metadata); err == nil { // for android (not CMFA) package names
+						if pkg, pkgErr := resolvePackageFromResolver(metadata); pkgErr == nil && pkg != "" { // for android (not CMFA) package names
 							metadata.Process = pkg
 						}
 					}
 				} else {
 					// check package names
-					pkg, err := process.FindPackageName(metadata)
+					pkg, err := resolvePackageFromResolver(metadata)
 					if err != nil {
 						log.Debugln("[Process] find process error for %s: %v", metadata.String(), err)
-					} else {
+					} else if pkg != "" {
 						metadata.Process = pkg
 					}
 				}
@@ -464,6 +500,11 @@ func resolveMetadata(metadata *C.Metadata) (proxy C.Proxy, rule C.Rule, err erro
 		helper.FindProcess()
 		helper.FindProcess = nil
 	case process.FindProcessOff:
+		if metadata.Type == C.TUN && metadata.Process == "" && process.DefaultPackageNameResolver != nil {
+			if pkg, pkgErr := resolvePackageFromResolver(metadata); pkgErr == nil && pkg != "" {
+				metadata.Process = pkg
+			}
+		}
 		helper.FindProcess = nil
 	}
 
