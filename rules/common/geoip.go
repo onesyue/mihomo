@@ -211,7 +211,7 @@ func (g *GEOIP) GetRecodeSize() int {
 }
 
 func NewGEOIP(country string, adapter string, isSrc, noResolveIP bool) (*GEOIP, error) {
-	return NewDNSGEOIP(country, adapter, isSrc, noResolveIP, false)
+	return NewDNSGEOIP(country, adapter, isSrc, noResolveIP, true)
 }
 
 // NewDNSGEOIP uses the seed only for the configured DNS fallback country.

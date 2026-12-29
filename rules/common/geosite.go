@@ -73,7 +73,7 @@ func (gs *GEOSITE) GetRecodeSize() int {
 }
 
 func NewGEOSITE(country string, adapter string) (*GEOSITE, error) {
-	return NewDNSGEOSITE(country, adapter, false)
+	return NewDNSGEOSITE(country, adapter, true)
 }
 
 // NewDNSGEOSITE preserves normal geosite behavior unless the first-use DNS seed is eligible.

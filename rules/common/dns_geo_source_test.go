@@ -63,3 +63,35 @@ func TestDNSSeedAdoptsMixedCaseIPv4AndIPv6(t *testing.T) {
 	require.False(t, filter.MatchIp(v6))
 	require.Equal(t, "gEOIp.DaT", *rule.dnsSource.live.Load())
 }
+
+func TestStandardRulesUseEmbeddedGeoSeedWhenDatMissing(t *testing.T) {
+	oldHome, oldSite, oldIP, oldMode := C.Path.HomeDir(), geodata.GeoSiteUrl(), geodata.GeoIpUrl(), geodata.GeodataMode()
+	dir := t.TempDir()
+	C.SetHomeDir(dir)
+	geodata.SetGeodataMode(true)
+	geodata.SetGeoSiteUrl("https://geo.yuetong.app/geox/geosite.dat")
+	geodata.SetGeoIpUrl("https://geo.yuetong.app/geox/geoip.dat")
+	geodata.ClearGeoSiteCache()
+	geodata.ClearGeoIPCache()
+	t.Cleanup(func() {
+		geodata.ClearGeoSiteCache()
+		geodata.ClearGeoIPCache()
+		geodata.SetGeoSiteUrl(oldSite)
+		geodata.SetGeoIpUrl(oldIP)
+		geodata.SetGeodataMode(oldMode)
+		C.SetHomeDir(oldHome)
+	})
+
+	for _, code := range []string{"cn", "private", "geolocation-!cn", "gfw"} {
+		gs, err := NewGEOSITE(code, "DIRECT")
+		require.NoError(t, err, "NewGEOSITE(%q) must start offline via embedded seed", code)
+		require.Greater(t, gs.GetRecodeSize(), 0, code)
+	}
+	require.NoFileExists(t, filepath.Join(dir, "GeoSite.dat"))
+
+	cnIP, err := NewGEOIP("CN", "DIRECT", false, true)
+	require.NoError(t, err)
+	require.True(t, cnIP.MatchIp(netip.MustParseAddr("223.5.5.5")))
+	require.False(t, cnIP.MatchIp(netip.MustParseAddr("8.8.8.8")))
+	require.NoFileExists(t, filepath.Join(dir, "GeoIP.dat"))
+}
