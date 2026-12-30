@@ -19,7 +19,17 @@ func junctionOrSkip(t *testing.T, link, target string) {
 	t.Helper()
 	out, err := exec.Command("cmd", "/c", "mklink", "/J", link, target).CombinedOutput()
 	if err != nil {
+		if os.Getenv("CI") != "" {
+			t.Fatalf("mklink /J failed on CI: %v: %s", err, out)
+		}
 		t.Skipf("mklink /J unavailable: %v: %s", err, out)
+	}
+	fi, err := os.Lstat(link)
+	if err != nil {
+		t.Fatalf("junction lstat: %v", err)
+	}
+	if !mayRedirect(fi.Mode()) {
+		t.Fatalf("mklink /J mode = %v, want a Windows name surrogate", fi.Mode())
 	}
 }
 

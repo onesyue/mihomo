@@ -27,6 +27,9 @@ var workflowPermissionPolicy = map[string]map[string]map[string]string{
 		"test": {"contents": "read"},
 		"race": {"contents": "read"},
 	},
+	filepath.FromSlash(".github/workflows/windows-junction.yml"): {
+		"junction": {"contents": "read"},
+	},
 }
 
 func TestWorkflowSecurityContracts(t *testing.T) {
@@ -78,7 +81,46 @@ func TestForkDefaultBranchRunsTests(t *testing.T) {
 			values = append(values, branch.Value)
 		}
 		require.Containsf(t, values, "master", "%s must cover the fork default branch", event)
+		if event == "push" {
+			require.Containsf(t, values, "lane/**", "%s must cover lane branch pushes", event)
+		}
 	}
+}
+
+func TestWindowsJunctionWorkflowRunsOnEveryBranchPush(t *testing.T) {
+	_, sourceFile, _, ok := runtime.Caller(0)
+	require.True(t, ok)
+	repoRoot := filepath.Clean(filepath.Join(filepath.Dir(sourceFile), "..", ".."))
+	data, err := os.ReadFile(filepath.Join(repoRoot, filepath.FromSlash(".github/workflows/windows-junction.yml")))
+	require.NoError(t, err)
+
+	var document yaml.Node
+	require.NoError(t, yaml.Unmarshal(data, &document))
+	require.Len(t, document.Content, 1)
+	root := document.Content[0]
+	on := mappingValue(root, "on")
+	require.NotNil(t, on)
+	require.NotNil(t, mappingValue(on, "workflow_dispatch"), "workflow_dispatch is required")
+
+	push := mappingValue(on, "push")
+	require.NotNil(t, push)
+	require.Nil(t, mappingValue(push, "paths"), "path filters drop branch pushes")
+	require.Nil(t, mappingValue(push, "paths-ignore"), "path filters drop branch pushes")
+	branches := mappingValue(push, "branches")
+	require.NotNil(t, branches)
+	require.Equal(t, yaml.SequenceNode, branches.Kind)
+	values := make([]string, 0, len(branches.Content))
+	for _, branch := range branches.Content {
+		values = append(values, branch.Value)
+	}
+	require.Contains(t, values, "**")
+
+	job := mappingValue(mappingValue(root, "jobs"), "junction")
+	require.NotNil(t, job)
+	runsOn := mappingValue(job, "runs-on")
+	require.NotNil(t, runsOn)
+	require.Equal(t, "windows-latest", runsOn.Value)
+	require.NotNil(t, mappingValue(job, "timeout-minutes"), "job timeout is required")
 }
 
 func TestWorkflowSecurityContractsRejectMutations(t *testing.T) {

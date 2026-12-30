@@ -1,0 +1,51 @@
+# Windows junction and symlink tests must run for every branch push and for
+# workflow_dispatch. The main Test matrix only lists Alpha, main, and master
+# and ignores some paths, so a lane push otherwise leaves only a queued
+# Dependency Graph run. This job stays on the free windows-latest runner.
+name: Windows junction
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - "**"
+
+permissions:
+  contents: read
+
+jobs:
+  junction:
+    permissions:
+      contents: read
+    runs-on: windows-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        go-version:
+          - '1.27'
+          - '1.26'
+    defaults:
+      run:
+        shell: bash
+    env:
+      CGO_ENABLED: 0
+      GOTOOLCHAIN: local
+      MSYS_NO_PATHCONV: "1"
+    steps:
+      - name: Checkout
+        timeout-minutes: 5
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        timeout-minutes: 5
+        uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
+        with:
+          go-download-base-url: 'https://github.com/MetaCubeX/go/releases/download/build'
+          go-version: ${{ matrix.go-version }}
+          cache: false
+
+      - name: Junction and symlink tests
+        timeout-minutes: 15
+        run: go test ./constant -count=1 -timeout 10m

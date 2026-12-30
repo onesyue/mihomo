@@ -14,6 +14,9 @@ import (
 func symlinkOrSkip(t *testing.T, target, link string) {
 	t.Helper()
 	if err := os.Symlink(target, link); err != nil {
+		if os.Getenv("CI") != "" {
+			t.Fatalf("symlink failed on CI: %v", err)
+		}
 		if runtime.GOOS == "windows" {
 			t.Skipf("symlink needs privilege on this runner: %v", err)
 		}

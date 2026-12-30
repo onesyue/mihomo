@@ -15,6 +15,7 @@ on:
       - Alpha
       - main
       - master
+      - "lane/**"
     tags:
       - "v*"
   pull_request:
