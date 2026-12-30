@@ -77,3 +77,22 @@ func TestIsSafePathRejectsJunctionPlantedInHome(t *testing.T) {
 		t.Fatalf("file appeared outside home: %v", err)
 	}
 }
+
+func TestIsSafePathAcceptsJunctionThatStaysInside(t *testing.T) {
+	home, _ := testHome(t)
+	real := filepath.Join(home, "real")
+	if err := os.MkdirAll(real, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(real, "epic.mrs"), []byte{0x28, 0xB5, 0x2F, 0xFD}, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	junctionOrSkip(t, filepath.Join(home, "ruleset"), real)
+	p := &path{homeDir: home}
+	if !p.IsSafePath("ruleset/x.mrs") {
+		t.Fatal("a junction inside home whose target stays inside was rejected")
+	}
+	if !p.IsSafePath("ruleset/epic.mrs") {
+		t.Fatal("an existing file under an inside junction was rejected")
+	}
+}
