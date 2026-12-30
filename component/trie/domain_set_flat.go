@@ -338,6 +338,9 @@ func OpenFlatDomainSetFile(path string, expectedMrsSHA256 [32]byte, expectedMrsL
 		// Empty set holds no slices into data; release mapping immediately.
 		_ = mapping.Close()
 	}
+	if ss != nil && mapping != nil {
+		ss.mapping = mapping
+	}
 	return ss, count, nil
 }
 

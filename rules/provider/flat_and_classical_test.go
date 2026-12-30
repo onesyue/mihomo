@@ -8,7 +8,6 @@ import (
 	"runtime"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/metacubex/mihomo/component/trie"
 	C "github.com/metacubex/mihomo/constant"
@@ -64,26 +63,14 @@ func TestDomainStrategyFlatMrsCacheHitCorruptRecoveryAndFallback(t *testing.T) {
 	require.False(t, ds2.Match(&C.Metadata{Host: "unrelated.example"}, C.RuleMatchHelper{}))
 
 	// Release ds1/ds2 before mutating flatFile on disk so Windows allows unlink/overwrite.
+	// Release the read-only mappings explicitly: on Windows the GC cleanup
+	// that unmaps them may not run before the rewrite below.
+	ds1.domainSet.ReleaseMapping()
+	ds2.domainSet.ReleaseMapping()
 	ds1, ds2, s1, s2 = nil, nil, nil, nil
-	runtime.GC()
-	runtime.GC()
 
 	// 3) Corrupting the .flat header triggers atomic rebuild and re-mmap.
-	// Windows refuses to truncate a file that still has a mapped view
-	// ("user-mapped section open"). The mapping is released by a GC cleanup,
-	// which runs asynchronously, so retry for a bounded time instead of
-	// trusting two GC cycles.
-	corrupt := []byte("YLMRSFL1-corrupted-short")
-	var writeErr error
-	for deadline := time.Now().Add(10 * time.Second); ; {
-		writeErr = os.WriteFile(flatFile, corrupt, 0o644)
-		if writeErr == nil || time.Now().After(deadline) {
-			break
-		}
-		runtime.GC()
-		time.Sleep(50 * time.Millisecond)
-	}
-	require.NoError(t, writeErr)
+	require.NoError(t, os.WriteFile(flatFile, []byte("YLMRSFL1-corrupted-short"), 0o644))
 	s3, err := rulesParse(mrsBytes, NewDomainStrategy(), P.MrsRule)
 	require.NoError(t, err)
 	ds3 := s3.(*domainStrategy)

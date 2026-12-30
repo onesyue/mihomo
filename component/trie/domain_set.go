@@ -25,6 +25,7 @@ type DomainSet struct {
 	labels              []byte
 	ranks, selects      []int32
 	backing             any
+	mapping             *flatMapping
 }
 
 // IsMapped reports whether ss is backed by a read-only memory-mapped flat file.
@@ -347,4 +348,16 @@ func countZeros(bm []uint64, ranks []int32, i int) int {
 func selectIthOne(bm []uint64, ranks, selects []int32, i int) int {
 	a, _ := bitmap.Select32R64(bm, selects, ranks, int32(i))
 	return int(a)
+}
+
+// ReleaseMapping unmaps a flat-file-backed DomainSet immediately instead of
+// waiting for the GC cleanup. It must only be called once no caller will read
+// the set again, because its slices point into the mapping. On Windows a
+// mapped file cannot be truncated or replaced, so tests that rewrite the
+// cache file release the mapping explicitly. No-op for heap-backed sets.
+func (ss *DomainSet) ReleaseMapping() {
+	if ss == nil || ss.mapping == nil {
+		return
+	}
+	_ = ss.mapping.Close()
 }
