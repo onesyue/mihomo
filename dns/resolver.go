@@ -62,6 +62,7 @@ type Resolver struct {
 	cacheGeneration       uint64
 	evictCooldown         sync.Map
 	nowFn                 func() time.Time
+	beforeFlightSelect    func() // test seam: runs after singleflight start, before select
 	policy                []dnsPolicy
 	defaultResolver       *Resolver
 }
@@ -291,40 +292,41 @@ func (r *Resolver) exchangeWithoutCacheWithRetry(ctx context.Context, m *D.Msg, 
 	}
 
 	ch := r.group.DoChan(key, fn)
-
-	var result singleflight.Result[*D.Msg]
-
-	select {
-	case result = <-ch:
-		break
-	case <-ctx.Done():
-		select {
-		case result = <-ch: // maybe ctxDone and chFinish in same time, get DoChan's result as much as possible
-			break
-		default:
-			go func() { // start a retrying monitor in background
-				result := <-ch
-				ret, err, shared := result.Val, result.Err, result.Shared
-				if err != nil && !shared && ret.Opcode < retryMax { // retry
-					r.group.DoChan(key, fn)
-				}
-			}()
-			return nil, ctx.Err()
+	retryFailedFlight := func(res singleflight.Result[*D.Msg]) {
+		failed := res.Err != nil && !res.Shared && res.Val != nil && res.Val.Opcode < retryMax
+		if failed { // retry
+			r.group.DoChan(key, fn)
 		}
 	}
 
-	ret, err, shared := result.Val, result.Err, result.Shared
-	if err != nil && !shared && ret.Opcode < retryMax { // retry
-		r.group.DoChan(key, fn)
+	var result singleflight.Result[*D.Msg]
+	if r.beforeFlightSelect != nil {
+		r.beforeFlightSelect()
 	}
 
+	select {
+	case result = <-ch:
+	case <-ctx.Done():
+		go func() { // start a retrying monitor in background
+			retryFailedFlight(<-ch)
+		}()
+		return nil, ctx.Err()
+	}
+	// select chooses at random when the flight result and the caller context
+	// are both ready. Cancellation must win; a failed flight still retries.
+	if cerr := ctx.Err(); cerr != nil {
+		retryFailedFlight(result)
+		return nil, cerr
+	}
+
+	ret, err, shared := result.Val, result.Err, result.Shared
+	retryFailedFlight(result)
 	if err == nil {
 		msg = ret
 		if shared {
 			msg = msg.Copy()
 		}
 	}
-
 	return
 }
 
