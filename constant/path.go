@@ -247,6 +247,16 @@ func resolveExistingPrefix(path string) (string, bool) {
 	var missing []string
 	for range 4096 {
 		if resolved, err := evalSymlinks(path); err == nil {
+			// filepath.EvalSymlinks follows symlinks only. On Windows a
+			// junction (mount point) is a name surrogate that Lstat reports
+			// as ModeIrregular, so EvalSymlinks returns the junction path
+			// itself, unchanged. A junction planted below the safe path and
+			// pointing outside it would then look contained. Expand those
+			// reparse points explicitly before the containment check.
+			resolved, ok := expandRedirects(resolved)
+			if !ok {
+				return "", false
+			}
 			for i := len(missing) - 1; i >= 0; i-- {
 				resolved = filepath.Join(resolved, missing[i])
 			}
@@ -406,4 +416,70 @@ func (p *path) GetExecutableFullPath() string {
 	}
 	res, _ := filepath.EvalSymlinks(exePath)
 	return res
+}
+
+// volumeRoot returns the root prefix of an absolute path: "/" on Unix and
+// `C:\` (or a UNC share root) on Windows.
+func volumeRoot(p string) string {
+	vol := filepath.VolumeName(p)
+	if strings.HasPrefix(p[len(vol):], string(filepath.Separator)) {
+		return vol + string(filepath.Separator)
+	}
+	return vol
+}
+
+// expandRedirects resolves every symlink, and on Windows every junction or
+// other name-surrogate reparse point, in the existing path p. Components are
+// walked from the volume root; a redirect is replaced by its target (read
+// with os.Readlink, which understands junctions) and the walk restarts from
+// that target. It fails closed when a redirect target cannot be read or the
+// chain is too long.
+func expandRedirects(p string) (string, bool) {
+	p = filepath.Clean(p)
+	vol := filepath.VolumeName(p)
+	rest := strings.TrimPrefix(p[len(vol):], string(filepath.Separator))
+	cur := volumeRoot(p)
+	parts := []string{}
+	if rest != "" {
+		parts = strings.Split(rest, string(filepath.Separator))
+	}
+	hops := 0
+	for len(parts) > 0 {
+		next := filepath.Join(cur, parts[0])
+		if cur == "" {
+			next = parts[0]
+		}
+		parts = parts[1:]
+		fi, err := os.Lstat(next)
+		if err != nil {
+			return "", false
+		}
+		if mayRedirect(fi.Mode()) {
+			hops++
+			if hops > 255 {
+				return "", false
+			}
+			target, err := os.Readlink(next)
+			if err != nil {
+				return "", false
+			}
+			if !filepath.IsAbs(target) {
+				target = filepath.Join(filepath.Dir(next), target)
+			}
+			target = filepath.Clean(target)
+			rebuilt := target
+			for _, r := range parts {
+				rebuilt = filepath.Join(rebuilt, r)
+			}
+			cur = volumeRoot(rebuilt)
+			trest := strings.TrimPrefix(rebuilt[len(filepath.VolumeName(rebuilt)):], string(filepath.Separator))
+			parts = []string{}
+			if trest != "" {
+				parts = strings.Split(trest, string(filepath.Separator))
+			}
+			continue
+		}
+		cur = next
+	}
+	return filepath.Clean(cur), true
 }

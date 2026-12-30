@@ -68,8 +68,15 @@ func TestIsSafePathRejectsJunctionPlantedInHome(t *testing.T) {
 	junctionOrSkip(t, filepath.Join(home, "ruleset"), outside)
 	p := &path{homeDir: home}
 	if p.IsSafePath("ruleset/x.mrs") {
-		t.Fatal("a junction inside home leading out of it was accepted")
+		t.Error("a junction inside home leading out of it was accepted")
 	}
+	// Attempt the write even when the check above failed, so the run shows
+	// whether a file could land outside home through the junction.
+	probe := filepath.Join(outside, "probe-direct.txt")
+	if err := os.WriteFile(probe, []byte("x"), 0o644); err != nil {
+		t.Fatalf("outside dir not writable, write assertion would be vacuous: %v", err)
+	}
+	_ = os.Remove(probe)
 	if err := p.WriteFileBeneath(filepath.Join(home, "ruleset", "x.mrs"), []byte("x"), 0o644); err == nil {
 		t.Fatal("write through a junction leading out of home succeeded")
 	}

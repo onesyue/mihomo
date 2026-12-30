@@ -75,6 +75,28 @@ jobs:
       - name: Verify Go env
         run: go env
 
+      # third_party/sing-tun embeds wintun.dll on Windows (//go:embed), and the
+      # DLLs are gitignored, so without staging them every package that imports
+      # sing-tun fails with "pattern amd64/wintun.dll: no matching files found".
+      # Same pinned Wintun 0.14.1 archive and SHA-256 values as YueLink
+      # windows/third_party/wintun/wintun.sha256.
+      - name: Stage pinned wintun.dll (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          zip=wintun-0.14.1.zip
+          curl --fail --silent --show-error --location --retry 3 --max-time 120 \
+            "https://www.wintun.net/builds/$zip" -o "$RUNNER_TEMP/$zip"
+          echo "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51  $RUNNER_TEMP/$zip" | sha256sum -c -
+          python3 -m zipfile -e "$RUNNER_TEMP/$zip" "$RUNNER_TEMP/wintun-extract"
+          dst=third_party/sing-tun/internal/wintun
+          mkdir -p "$dst/amd64" "$dst/arm64"
+          cp "$RUNNER_TEMP/wintun-extract/wintun/bin/amd64/wintun.dll" "$dst/amd64/wintun.dll"
+          cp "$RUNNER_TEMP/wintun-extract/wintun/bin/arm64/wintun.dll" "$dst/arm64/wintun.dll"
+          echo "e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce  $dst/amd64/wintun.dll" | sha256sum -c -
+          echo "f7ba89005544be9d85231a9e0d5f23b2d15b3311667e2dad0debd344918a3f80  $dst/arm64/wintun.dll" | sha256sum -c -
+
       - name: Remove inbound test for macOS
         if: ${{ runner.os == 'macOS' }}
         run: |
