@@ -135,6 +135,13 @@ func TestFakeIPWriteBehindTimerAndFlushFakeIPClear(t *testing.T) {
 	}, 2500*time.Millisecond, 25*time.Millisecond)
 
 	// Verify idle state after timer fires: timer disarmed and worker stopped (0 Hz).
+	// The database commit becomes visible before the worker marks itself stopped,
+	// so wait (bounded) for that worker to finish instead of sampling it immediately.
+	require.Eventually(t, func() bool {
+		cf.fakeipMu.Lock()
+		defer cf.fakeipMu.Unlock()
+		return !cf.fakeipFlushRunning
+	}, 2500*time.Millisecond, 10*time.Millisecond, "FakeIP flush worker should stop after committing")
 	cf.fakeipMu.Lock()
 	armed := cf.fakeipTimerArmed
 	running := cf.fakeipFlushRunning
