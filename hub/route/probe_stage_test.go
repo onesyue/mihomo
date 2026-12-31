@@ -3,8 +3,11 @@ package route
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
+	"net/netip"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -13,6 +16,8 @@ import (
 
 	"github.com/metacubex/mihomo/adapter"
 	"github.com/metacubex/mihomo/adapter/outbound"
+	"github.com/metacubex/mihomo/common/probestage"
+	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/transport/vmess"
 )
 
@@ -320,6 +325,159 @@ func TestRealityAndHY2ProbeFailureStagesAndPartialWaterfallJSON(t *testing.T) {
 		for _, unreached := range []string{"tls_ms", "ttfb_ms"} {
 			if _, ok := payload[unreached]; ok {
 				t.Fatalf("unreached key %q must be omitted on cold HY2 504: %v", unreached, payload)
+			}
+		}
+		if got := w.Header().Get("X-Yue-Probe-Relay-Hash"); got != "" {
+			t.Fatalf("loopback HY2 probe must omit X-Yue-Probe-Relay-Hash, got %q", got)
+		}
+	})
+}
+
+type fakeRelayRemoteConn struct {
+	net.Conn
+	remote net.Addr
+}
+
+func (c fakeRelayRemoteConn) RemoteAddr() net.Addr { return c.remote }
+
+type relayProbeAdapter struct {
+	*outbound.Base
+	targetAddr string
+	relayIP    string
+	failErr    error
+	hang       bool
+}
+
+func (a *relayProbeAdapter) DialContext(ctx context.Context, _ *C.Metadata) (C.Conn, error) {
+	if a.relayIP != "" {
+		probestage.RecordRelayIPAttempt(ctx, netip.MustParseAddr(a.relayIP))
+	}
+	if a.hang {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	if a.failErr != nil {
+		return nil, a.failErr
+	}
+	raw, err := (&net.Dialer{}).DialContext(ctx, "tcp", a.targetAddr)
+	if err != nil {
+		return nil, err
+	}
+	var c net.Conn = raw
+	if a.relayIP != "" {
+		c = fakeRelayRemoteConn{
+			Conn:   raw,
+			remote: &net.TCPAddr{IP: net.ParseIP(a.relayIP), Port: 443},
+		}
+		probestage.RecordRelayNetAddr(ctx, c.RemoteAddr())
+	}
+	return outbound.NewConn(c, a), nil
+}
+
+func TestGetProxyDelayRelayHashHeaderSuccessFailureAndPrivacy(t *testing.T) {
+	// Cross-check vector: sha256("relay-v1|203.0.113.10")[0:8] == "70feae6c".
+	const (
+		relayIP   = "203.0.113.10"
+		wantHash  = "70feae6c"
+		mappedIP  = "::ffff:203.0.113.7"
+		mappedHex = "7f31a5d2"
+	)
+
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer target.Close()
+
+	t.Run("200_success_sets_hash_without_raw_ip", func(t *testing.T) {
+		p := adapter.NewProxy(&relayProbeAdapter{
+			Base:       outbound.NewBase(outbound.BaseOption{Name: "relay-ok", Type: C.Vless}),
+			targetAddr: target.Listener.Addr().String(),
+			relayIP:    relayIP,
+		})
+		r := httptest.NewRequest("GET", "/delay?timeout=1000&url="+target.URL, nil)
+		r = r.WithContext(context.WithValue(r.Context(), CtxKeyProxy, p))
+		w := httptest.NewRecorder()
+		getProxyDelay(w, r)
+
+		if w.Code != http.StatusOK {
+			t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+		}
+		if got := w.Header().Get("X-Yue-Probe-Relay-Hash"); got != wantHash {
+			t.Fatalf("X-Yue-Probe-Relay-Hash = %q, want %q", got, wantHash)
+		}
+		if strings.Contains(w.Body.String(), relayIP) {
+			t.Fatalf("response body leaked raw relay IP: %s", w.Body.String())
+		}
+		for k, vals := range w.Header() {
+			for _, v := range vals {
+				if strings.Contains(v, relayIP) {
+					t.Fatalf("response header %s leaked raw relay IP: %s", k, v)
+				}
+			}
+		}
+	})
+
+	t.Run("503_failure_sets_hash_and_unmaps_ipv4_in_ipv6", func(t *testing.T) {
+		p := adapter.NewProxy(&relayProbeAdapter{
+			Base:    outbound.NewBase(outbound.BaseOption{Name: "relay-fail", Type: C.Vless}),
+			relayIP: mappedIP,
+			failErr: errors.New("connection refused"),
+		})
+		r := httptest.NewRequest("GET", "/delay?timeout=1000&url="+target.URL, nil)
+		r = r.WithContext(context.WithValue(r.Context(), CtxKeyProxy, p))
+		w := httptest.NewRecorder()
+		getProxyDelay(w, r)
+
+		if w.Code != http.StatusServiceUnavailable {
+			t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+		}
+		if got := w.Header().Get("X-Yue-Probe-Relay-Hash"); got != mappedHex {
+			t.Fatalf("X-Yue-Probe-Relay-Hash = %q, want %q", got, mappedHex)
+		}
+		if strings.Contains(w.Body.String(), "203.0.113.7") {
+			t.Fatalf("response body leaked raw relay IP: %s", w.Body.String())
+		}
+	})
+
+	t.Run("504_timeout_sets_attempted_relay_hash", func(t *testing.T) {
+		p := adapter.NewProxy(&relayProbeAdapter{
+			Base:    outbound.NewBase(outbound.BaseOption{Name: "relay-timeout", Type: C.Vless}),
+			relayIP: relayIP,
+			hang:    true,
+		})
+		r := httptest.NewRequest("GET", "/delay?timeout=80&url="+target.URL, nil)
+		r = r.WithContext(context.WithValue(r.Context(), CtxKeyProxy, p))
+		w := httptest.NewRecorder()
+		getProxyDelay(w, r)
+
+		if w.Code != http.StatusGatewayTimeout {
+			t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+		}
+		if got := w.Header().Get("X-Yue-Probe-Relay-Hash"); got != wantHash {
+			t.Fatalf("X-Yue-Probe-Relay-Hash = %q, want %q", got, wantHash)
+		}
+		if strings.Contains(w.Body.String(), relayIP) {
+			t.Fatalf("response body leaked raw relay IP: %s", w.Body.String())
+		}
+	})
+
+	t.Run("loopback_unspecified_and_link_local_omit_header", func(t *testing.T) {
+		for _, ip := range []string{"127.0.0.1", "::1", "0.0.0.0", "169.254.1.1", "fe80::1"} {
+			p := adapter.NewProxy(&relayProbeAdapter{
+				Base:       outbound.NewBase(outbound.BaseOption{Name: "relay-skip-" + ip, Type: C.Vless}),
+				targetAddr: target.Listener.Addr().String(),
+				relayIP:    ip,
+			})
+			r := httptest.NewRequest("GET", "/delay?timeout=1000&url="+target.URL, nil)
+			r = r.WithContext(context.WithValue(r.Context(), CtxKeyProxy, p))
+			w := httptest.NewRecorder()
+			getProxyDelay(w, r)
+
+			if w.Code != http.StatusOK {
+				t.Fatalf("ip=%s status=%d body=%s", ip, w.Code, w.Body.String())
+			}
+			if got := w.Header().Get("X-Yue-Probe-Relay-Hash"); got != "" {
+				t.Fatalf("ip=%s must omit X-Yue-Probe-Relay-Hash, got %q", ip, got)
 			}
 		}
 	})

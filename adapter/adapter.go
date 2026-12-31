@@ -227,6 +227,9 @@ func (p *Proxy) doURLTest(ctx context.Context, url string, expectedStatus utils.
 	}
 	if trace != nil {
 		trace.EnsureDialRecorded(time.Since(firstStart))
+		if trace.RelayHash() == "" && !isNonRelayProxy(p, instance) {
+			probestage.RecordRelayNetAddr(ctx, instance.RemoteAddr())
+		}
 	}
 	defer func() {
 		_ = instance.Close()
@@ -384,6 +387,24 @@ func (p *Proxy) doURLTest(ctx context.Context, url string, expectedStatus utils.
 		t = 1
 	}
 	return
+}
+
+func isNonRelayProxy(p *Proxy, conn C.Conn) bool {
+	if p != nil {
+		switch p.Type() {
+		case C.Direct, C.Compatible, C.Reject, C.RejectDrop, C.Pass, C.Hysteria2:
+			return true
+		}
+	}
+	if conn != nil {
+		if chains := conn.Chains(); len(chains) > 0 {
+			switch chains[0] {
+			case "DIRECT", "COMPATIBLE", "REJECT", "REJECT-DROP", "PASS":
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // Test-only commit hooks. Production leaves these nil. They must not be

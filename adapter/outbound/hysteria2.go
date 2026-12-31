@@ -835,6 +835,9 @@ func (h *Hysteria2) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.
 	h.evictStaleQUICConn()
 	if detach := h.attachProbeTrace(ctx); detach != nil {
 		defer detach()
+		if qc := h.activeQuicConn.Load(); qc != nil && qc.Context().Err() == nil {
+			probestage.RecordRelayNetAddrAttempt(ctx, qc.RemoteAddr())
+		}
 	}
 	ctxAliveBeforeDial := ctx.Err() == nil
 	c, err := h.client.DialConn(ctx, M.ParseSocksaddrHostPort(metadata.String(), metadata.DstPort))
@@ -845,6 +848,9 @@ func (h *Hysteria2) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.
 			err = dialattempt.BeforeApplicationData(err)
 		}
 		return nil, err
+	}
+	if qc := h.activeQuicConn.Load(); qc != nil {
+		probestage.RecordRelayNetAddr(ctx, qc.RemoteAddr())
 	}
 	transferred = true
 	return NewConn(newHY2HandshakeStreamConn(c, h, h.activeQuicConn.Load(), h.effectiveDeadPathTimeout()), h), nil

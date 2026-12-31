@@ -91,10 +91,23 @@ func DialContext(ctx context.Context, network, address string, options ...Option
 	if trackConnect {
 		probestage.EndConnect(ctx, time.Since(connectStart))
 	}
+	if err == nil && conn != nil && shouldRecordProbeRelay(opt) {
+		probestage.RecordRelayNetAddr(ctx, conn.RemoteAddr())
+	}
 	if err != nil && shouldEvictProxyHostOnDialFailure(ctxAliveBeforeConnect, ctx, host, opt) {
 		resolver.EvictProxyHostWithResolver(host, opt.resolver)
 	}
 	return conn, err
+}
+
+func shouldRecordProbeRelay(opt option) bool {
+	if !isDirectSocketDialer(opt.netDialer) {
+		return false
+	}
+	if opt.hasResolver && opt.resolver == resolver.DirectHostResolver {
+		return false
+	}
+	return true
 }
 
 func shouldEvictProxyHostOnDialFailure(ctxAliveBeforeConnect bool, ctx context.Context, host string, opt option) bool {
@@ -192,6 +205,9 @@ func dialContext(ctx context.Context, network string, destination netip.Addr, po
 func dialContextInner(ctx context.Context, network string, destination netip.Addr, port string, opt option) (net.Conn, error) {
 	var address string
 	destination, port = resolver.LookupIP4P(destination, port)
+	if shouldRecordProbeRelay(opt) {
+		probestage.RecordRelayIPAttempt(ctx, destination)
+	}
 	address = net.JoinHostPort(destination.String(), port)
 
 	netDialer := opt.netDialer

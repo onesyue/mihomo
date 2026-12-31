@@ -218,6 +218,9 @@ func getProxyDelay(w http.ResponseWriter, r *http.Request) {
 
 	ctx, stages := probestage.New(ctx)
 	delay, err := proxy.URLTest(ctx, url, expectedStatus)
+	if relayHash := stages.RelayHash(); relayHash != "" {
+		w.Header().Set("X-Yue-Probe-Relay-Hash", relayHash)
+	}
 	if err != nil || delay == 0 || ctx.Err() != nil {
 		failureStage := classifyProbeTraceFailure(stages, err, delay == 0)
 		w.Header().Set("X-Yue-Probe-Failure-Stage", failureStage)

@@ -33,6 +33,7 @@ func DialQuic(ctx context.Context, address string, opts []dialer.Option, pDialer
 			if err != nil {
 				return nil, err
 			}
+			probestage.RecordRelayIPAttempt(ctx, addrPort.Addr())
 			connectStart := time.Now()
 			probestage.BeginConnect(ctx)
 			defer func() {
@@ -77,6 +78,9 @@ func DialQuic(ctx context.Context, address string, opts []dialer.Option, pDialer
 		return nil, nil, err
 	}
 	nc := c.(quicNetConn)
+	if nc.Conn != nil {
+		probestage.RecordRelayNetAddr(ctx, nc.Conn.RemoteAddr())
+	}
 	return nc.pc, nc.Conn, nil
 }
 

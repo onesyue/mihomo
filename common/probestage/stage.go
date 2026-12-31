@@ -1,14 +1,25 @@
-// Package probestage records only closed stage enums and millisecond phase
-// durations for an existing URL test. It never dials, changes deadlines, or
-// retains addresses, credentials or errors.
+// Package probestage records only closed stage enums, millisecond phase
+// durations, and the non-reversible 8-hex relay IP attribution hash for an
+// existing URL test. It never dials, changes deadlines, or retains raw
+// addresses, credentials or errors.
 package probestage
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"net"
+	"net/netip"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+)
+
+const (
+	relayIPHashPrefix    = "relay-v1|"
+	relayIPHashByteCount = 4 // 8 lowercase hex characters
 )
 
 type Stage uint32
@@ -63,17 +74,21 @@ func (w waterfallState) active() bool {
 }
 
 type traceSnapshot struct {
-	stage     Stage
-	waterfall waterfallState
+	stage              Stage
+	waterfall          waterfallState
+	relayHash          string
+	relayHashConfirmed bool
 }
 
 type key struct{}
 
 type Trace struct {
-	stage     atomic.Uint32
-	mu        sync.Mutex
-	mirrors   []*Trace
-	waterfall waterfallState
+	stage              atomic.Uint32
+	mu                 sync.Mutex
+	mirrors            []*Trace
+	waterfall          waterfallState
+	relayHash          string
+	relayHashConfirmed bool
 }
 
 func New(ctx context.Context) (context.Context, *Trace) {
@@ -133,8 +148,10 @@ func (t *Trace) StopMirroring(other *Trace) {
 
 func (t *Trace) snapshotLocked() traceSnapshot {
 	return traceSnapshot{
-		stage:     Stage(t.stage.Load()),
-		waterfall: t.waterfall,
+		stage:              Stage(t.stage.Load()),
+		waterfall:          t.waterfall,
+		relayHash:          t.relayHash,
+		relayHashConfirmed: t.relayHashConfirmed,
 	}
 }
 
@@ -143,12 +160,36 @@ func (t *Trace) applySnapshot(snap traceSnapshot) {
 		return
 	}
 	t.assignAtLeast(snap.stage)
-	if !snap.waterfall.active() {
+	if !snap.waterfall.active() && snap.relayHash == "" {
 		return
 	}
 	t.mu.Lock()
-	mergeWaterfall(&t.waterfall, snap.waterfall)
+	if snap.waterfall.active() {
+		mergeWaterfall(&t.waterfall, snap.waterfall)
+	}
+	relayChanged := false
+	if snap.relayHash != "" {
+		if snap.relayHashConfirmed {
+			if !t.relayHashConfirmed || t.relayHash != snap.relayHash {
+				t.relayHash = snap.relayHash
+				t.relayHashConfirmed = true
+				relayChanged = true
+			}
+		} else if !t.relayHashConfirmed && t.relayHash != snap.relayHash {
+			t.relayHash = snap.relayHash
+			relayChanged = true
+		}
+	}
+	var mirrors []*Trace
+	var nextSnap traceSnapshot
+	if relayChanged && len(t.mirrors) > 0 {
+		nextSnap = t.snapshotLocked()
+		mirrors = slices.Clone(t.mirrors)
+	}
 	t.mu.Unlock()
+	for _, m := range mirrors {
+		m.applySnapshot(nextSnap)
+	}
 }
 
 func mergeWaterfall(dst *waterfallState, src waterfallState) {
@@ -493,4 +534,158 @@ func (t *Trace) FailureStage() string {
 	default:
 		return "unknown"
 	}
+}
+
+// RelayIPHash computes the deterministic, non-reversible 8-hex attribution
+// hash hex(sha256("relay-v1|" + canonicalIP))[0:8], matching Dart
+// NodeTelemetry.relayIpHash. Returns "" for invalid, zone-scoped, loopback,
+// unspecified, or link-local addresses.
+func RelayIPHash(ip netip.Addr) string {
+	if !ip.IsValid() || ip.Zone() != "" {
+		return ""
+	}
+	ip = ip.Unmap()
+	if ip.IsLoopback() || ip.IsUnspecified() || ip.IsLinkLocalUnicast() {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(relayIPHashPrefix + ip.String()))
+	return hex.EncodeToString(sum[:relayIPHashByteCount])
+}
+
+// RelayIPHashString parses a raw IP string (not host:port) and computes
+// RelayIPHash. Returns "" for invalid or non-public addresses.
+func RelayIPHashString(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.Contains(trimmed, "%") {
+		return ""
+	}
+	ip, err := netip.ParseAddr(trimmed)
+	if err != nil {
+		return ""
+	}
+	return RelayIPHash(ip)
+}
+
+// RelayNetAddrHash extracts the remote IP from a net.Addr and computes
+// RelayIPHash without retaining the raw address.
+func RelayNetAddrHash(addr net.Addr) string {
+	ip, ok := netAddrToIP(addr)
+	if !ok {
+		return ""
+	}
+	return RelayIPHash(ip)
+}
+
+func netAddrToIP(addr net.Addr) (netip.Addr, bool) {
+	if addr == nil {
+		return netip.Addr{}, false
+	}
+	switch a := addr.(type) {
+	case *net.TCPAddr:
+		if a == nil || a.Zone != "" {
+			return netip.Addr{}, false
+		}
+		return netip.AddrFromSlice(a.IP)
+	case *net.UDPAddr:
+		if a == nil || a.Zone != "" {
+			return netip.Addr{}, false
+		}
+		return netip.AddrFromSlice(a.IP)
+	case *net.IPAddr:
+		if a == nil || a.Zone != "" {
+			return netip.Addr{}, false
+		}
+		return netip.AddrFromSlice(a.IP)
+	case interface{ AddrPort() netip.AddrPort }:
+		ap := a.AddrPort()
+		return ap.Addr(), ap.IsValid()
+	default:
+		s := strings.TrimSpace(addr.String())
+		if s == "" {
+			return netip.Addr{}, false
+		}
+		if ap, err := netip.ParseAddrPort(s); err == nil {
+			return ap.Addr(), true
+		}
+		if host, _, err := net.SplitHostPort(s); err == nil {
+			if ip, err := netip.ParseAddr(host); err == nil {
+				return ip, true
+			}
+		}
+		if ip, err := netip.ParseAddr(s); err == nil {
+			return ip, true
+		}
+		return netip.Addr{}, false
+	}
+}
+
+func (t *Trace) recordRelayHash(hash string, confirmed bool) {
+	if t == nil || hash == "" {
+		return
+	}
+	t.mu.Lock()
+	changed := false
+	if confirmed {
+		if !t.relayHashConfirmed || t.relayHash != hash {
+			t.relayHash = hash
+			t.relayHashConfirmed = true
+			changed = true
+		}
+	} else if !t.relayHashConfirmed && t.relayHash != hash {
+		t.relayHash = hash
+		changed = true
+	}
+	if !changed {
+		t.mu.Unlock()
+		return
+	}
+	snap := t.snapshotLocked()
+	mirrors := slices.Clone(t.mirrors)
+	t.mu.Unlock()
+	for _, m := range mirrors {
+		m.applySnapshot(snap)
+	}
+}
+
+// RecordRelayIPAttempt records a tentative relay IP hash before a dial attempt
+// completes (used for timeouts and dial failures). It never overwrites a
+// confirmed winning relay hash.
+func RecordRelayIPAttempt(ctx context.Context, ip netip.Addr) {
+	if t := FromContext(ctx); t != nil {
+		t.recordRelayHash(RelayIPHash(ip), false)
+	}
+}
+
+// RecordRelayIP records the confirmed relay IP hash of the connected outbound.
+func RecordRelayIP(ctx context.Context, ip netip.Addr) {
+	if t := FromContext(ctx); t != nil {
+		t.recordRelayHash(RelayIPHash(ip), true)
+	}
+}
+
+// RecordRelayNetAddrAttempt records a tentative relay IP hash from a net.Addr.
+func RecordRelayNetAddrAttempt(ctx context.Context, addr net.Addr) {
+	if t := FromContext(ctx); t != nil {
+		t.recordRelayHash(RelayNetAddrHash(addr), false)
+	}
+}
+
+// RecordRelayNetAddr records the confirmed relay IP hash from a connected
+// outbound's RemoteAddr.
+func RecordRelayNetAddr(ctx context.Context, addr net.Addr) {
+	if t := FromContext(ctx); t != nil {
+		t.recordRelayHash(RelayNetAddrHash(addr), true)
+	}
+}
+
+// RelayHash returns the recorded 8-hex relay IP hash, or "" when unknown or
+// excluded (loopback, unspecified, link-local, non-relay).
+func (t *Trace) RelayHash() string {
+	if t == nil {
+		return ""
+	}
+	t.mu.Lock()
+	h := t.relayHash
+	t.mu.Unlock()
+	return h
 }

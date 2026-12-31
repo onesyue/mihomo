@@ -8,7 +8,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/metacubex/mihomo/common/probestage"
 	"github.com/metacubex/mihomo/component/reachhook"
+	"github.com/metacubex/mihomo/component/resolver"
 )
 
 type hookRecord struct {
@@ -124,5 +126,27 @@ func TestDualStackHappyEyeballs150msTimerPreAndPostExpiryFallback(t *testing.T) 
 	_ = c2.Close()
 	if elapsed2 < 180*time.Millisecond || elapsed2 >= 350*time.Millisecond {
 		t.Fatalf("post-timer fallback must return as soon as fallback connects (~190ms), got %v", elapsed2)
+	}
+}
+
+func TestDialContextRecordsProbeRelayAttemptAndSkipsDirectResolver(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	ctx, trace := probestage.New(ctx)
+
+	// Dialing a TEST-NET IP with a tight deadline records the attempted relay
+	// hash even when the dial fails/times out.
+	_, _ = DialContext(ctx, "tcp4", "203.0.113.10:443")
+	if got := trace.RelayHash(); got != "70feae6c" {
+		t.Fatalf("proxy dial relay hash = %q, want 70feae6c", got)
+	}
+
+	// DirectHostResolver dials target URLs directly and must never emit a relay hash.
+	directCtx, directCancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer directCancel()
+	directCtx, directTrace := probestage.New(directCtx)
+	_, _ = DialContext(directCtx, "tcp4", "203.0.113.10:443", WithResolver(resolver.DirectHostResolver))
+	if got := directTrace.RelayHash(); got != "" {
+		t.Fatalf("direct resolver must not record relay hash, got %q", got)
 	}
 }
